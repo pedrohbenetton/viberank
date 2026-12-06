@@ -212,8 +212,9 @@ def build_index_from_embeddings(
     tune_alpha: bool = True,
     fixed_alpha: float | None = None,
     alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+    skip_umap: bool = False,
 ) -> dict[str, Any]:
-    """Fuse embeddings, validate alignment, build FAISS + UMAP 2D, and persist artifacts."""
+    """Fuse embeddings, validate alignment, build FAISS + optional UMAP 2D, and persist."""
     validate_catalog_df(catalog_df)
     num_items = len(catalog_df)
     validate_interactions_df(interactions_df, num_items=num_items)
@@ -247,7 +248,11 @@ def build_index_from_embeddings(
     )
 
     index = build_faiss_index(item_fused)
-    umap_df = build_umap_2d(item_fused=item_fused, catalog_df=catalog_df, seed=cfg.seed)
+    umap_df = (
+        None
+        if skip_umap
+        else build_umap_2d(item_fused=item_fused, catalog_df=catalog_df, seed=cfg.seed)
+    )
 
     target_dir = output_dir or cfg.paths.embeddings_dir(run_name)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -263,7 +268,8 @@ def build_index_from_embeddings(
     np.save(txt_path, item_txt)
     np.save(fused_path, item_fused)
     faiss.write_index(index, str(faiss_path))
-    umap_df.to_parquet(umap_path, index=False)
+    if umap_df is not None:
+        umap_df.to_parquet(umap_path, index=False)
 
     meta = {
         "run_name": run_name,
@@ -280,7 +286,7 @@ def build_index_from_embeddings(
         **meta,
         "output_dir": str(target_dir),
         "faiss_ntotal": int(index.ntotal),
-        "umap_rows": int(len(umap_df)),
+        "umap_rows": 0 if umap_df is None else int(len(umap_df)),
     }
 
 
@@ -294,6 +300,7 @@ def build_index_from_config(
     tune_alpha: bool = True,
     fixed_alpha: float | None = None,
     batch_size: int = 64,
+    skip_umap: bool = False,
 ) -> dict[str, Any]:
     """Build Stage 1 index from either precomputed ``item_{img,txt}.npy`` or a HF/SigLIP2 model."""
     paths = cfg.paths
@@ -329,6 +336,7 @@ def build_index_from_config(
         output_dir=output_dir,
         tune_alpha=tune_alpha,
         fixed_alpha=fixed_alpha,
+        skip_umap=skip_umap,
     )
 
 
@@ -345,6 +353,7 @@ def main() -> None:
     parser.add_argument("--fixed-alpha", type=float, default=None)
     parser.add_argument("--no-tune-alpha", action="store_true", default=False)
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--skip-umap", action="store_true", default=False)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -358,6 +367,7 @@ def main() -> None:
         tune_alpha=not args.no_tune_alpha,
         fixed_alpha=args.fixed_alpha,
         batch_size=args.batch_size,
+        skip_umap=args.skip_umap,
     )
     print(
         f"Built index '{result['run_name']}': ntotal={result['faiss_ntotal']}, "

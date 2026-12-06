@@ -17,7 +17,9 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -246,7 +248,10 @@ def train_siglip2(
     batch_size: int = 32,
     learning_rate: float = 2e-5,
     max_steps: int | None = None,
+    max_batch_hard_negs: int = 32,
     grad_checkpointing: bool = False,
+    log_every: int = 100,
+    warmup_ratio: float = 0.05,
     push_to_hub: bool = False,
 ) -> Path:
     """Fine-tune SigLIP 2 with LoRA, merge adapters via ``merge_and_unload()``, and export.
@@ -278,6 +283,7 @@ def train_siglip2(
     save_dir.mkdir(parents=True, exist_ok=True)
 
     torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
@@ -285,7 +291,14 @@ def train_siglip2(
     base_model = AutoModel.from_pretrained(cfg.stage1.base_model_id)
 
     if grad_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
-        base_model.gradient_checkpointing_enable()
+        try:
+            base_model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        except TypeError:
+            base_model.gradient_checkpointing_enable()
+        if hasattr(base_model, "enable_input_require_grads"):
+            base_model.enable_input_require_grads()
 
     if not spec.train_vision and hasattr(base_model, "vision_model"):
         for param in base_model.vision_model.parameters():
@@ -336,6 +349,14 @@ def train_siglip2(
         batch_size=batch_size,
         shuffle=True,
         collate_fn=_collate,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    total_planned_steps = epochs * max(1, len(loader))
+    if max_steps is not None:
+        total_planned_steps = min(total_planned_steps, int(max_steps))
+    warmup_steps = (
+        max(1, int(total_planned_steps * warmup_ratio)) if total_planned_steps > 10 else 0
     )
 
     optimizer = torch.optim.AdamW(
@@ -343,6 +364,15 @@ def train_siglip2(
         lr=learning_rate,
         weight_decay=1e-2,
     )
+
+    def _lr_lambda(curr_step: int) -> float:
+        if warmup_steps > 0 and curr_step < warmup_steps:
+            return float(curr_step + 1) / float(warmup_steps)
+        denom = max(1, total_planned_steps - warmup_steps)
+        progress = min(1.0, float(curr_step - warmup_steps) / float(denom))
+        return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     def _encode_texts(texts: list[str]) -> torch.Tensor:
         inputs = processor(
@@ -370,6 +400,14 @@ def train_siglip2(
         return F.normalize(alpha * img_f + (1.0 - alpha) * txt_f, p=2, dim=-1)
 
     step = 0
+    t_start = time.perf_counter()
+    running_loss = 0.0
+    print(
+        f"[train_siglip2] ablation={spec.name} | pairs={len(pairs_df)} | "
+        f"planned_steps={total_planned_steps} | device={device} | bf16={use_bf16} | "
+        f"grad_ckpt={grad_checkpointing} | max_batch_hard_negs={max_batch_hard_negs}",
+        flush=True,
+    )
     for epoch in range(epochs):
         for batch in loader:
             optimizer.zero_grad(set_to_none=True)
@@ -416,6 +454,11 @@ def train_siglip2(
                     flat_negs = [neg for neg_list in batch["hard_neg_idxs"] for neg in neg_list]
                     if flat_negs:
                         unique_negs = sorted(set(flat_negs))
+                        if max_batch_hard_negs > 0 and len(unique_negs) > max_batch_hard_negs:
+                            chosen = rng.choice(
+                                unique_negs, size=max_batch_hard_negs, replace=False
+                            )
+                            unique_negs = sorted(int(x) for x in chosen)
                         neg_emb = _encode_items_multimodal(unique_negs)
                         key_pool = torch.cat([pos_emb, neg_emb], dim=0)
                         key_item_idxs.extend(unique_negs)
@@ -443,8 +486,31 @@ def train_siglip2(
 
             loss.backward()
             optimizer.step()
+            scheduler.step()
 
             step += 1
+            running_loss += float(loss.detach().cpu().item())
+
+            if log_every > 0 and (
+                step % log_every == 0 or step == 1 or step == total_planned_steps
+            ):
+                avg_loss = running_loss / (log_every if step % log_every == 0 and step > 1 else 1)
+                if step % log_every == 0:
+                    running_loss = 0.0
+                elapsed = time.perf_counter() - t_start
+                eta_s = (elapsed / step) * max(0, total_planned_steps - step)
+                cur_lr = float(scheduler.get_last_lr()[0])
+                vram_msg = ""
+                if device.type == "cuda":
+                    vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
+                    vram_msg = f" | peak_vram={vram_gb:.2f}GB"
+                print(
+                    f"[{spec.run_name}] step {step}/{total_planned_steps} | "
+                    f"loss={avg_loss:.4f} | lr={cur_lr:.2e} | "
+                    f"elapsed={elapsed:.1f}s | eta={eta_s:.0f}s{vram_msg}",
+                    flush=True,
+                )
+
             if max_steps is not None and step >= max_steps:
                 break
         if max_steps is not None and step >= max_steps:
@@ -543,6 +609,9 @@ def run_model_smoke_test(
             epochs=1,
             batch_size=sample_batch_size,
             max_steps=1,
+            max_batch_hard_negs=4,
+            grad_checkpointing=True,
+            log_every=1,
             push_to_hub=False,
         )
         reloaded_model = AutoModel.from_pretrained(str(saved_dir))
@@ -582,6 +651,7 @@ def extract_siglip2_embeddings(
     from transformers import AutoModel, AutoProcessor
 
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     processor = AutoProcessor.from_pretrained(str(model_name_or_path))
     model = AutoModel.from_pretrained(str(model_name_or_path)).to(device)
     model.eval()
@@ -591,32 +661,42 @@ def extract_siglip2_embeddings(
 
     img_chunks: list[np.ndarray] = []
     txt_chunks: list[np.ndarray] = []
+    n_total = len(catalog_df)
     with torch.no_grad():
-        for start in range(0, len(catalog_df), batch_size):
-            end = min(start + batch_size, len(catalog_df))
+        for step_idx, start in enumerate(range(0, n_total, batch_size), start=1):
+            end = min(start + batch_size, n_total)
             batch_titles = titles[start:end]
             batch_imgs = []
             for raw in img_bytes[start:end]:
                 with Image.open(io.BytesIO(raw)) as img:
                     batch_imgs.append(img.convert("RGB"))
 
-            img_inputs = processor(images=batch_imgs, return_tensors="pt")
-            img_inputs = {k: v.to(device) for k, v in img_inputs.items()}
-            img_feats = _extract_feature_tensor(model.get_image_features(**img_inputs))
-            img_feats = F.normalize(img_feats, p=2, dim=-1).cpu().numpy().astype(np.float32)
-            img_chunks.append(img_feats)
-
-            txt_inputs = processor(
-                text=batch_titles,
-                padding="max_length",
-                max_length=64,
-                truncation=True,
-                return_tensors="pt",
+            autocast_ctx = (
+                torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                if use_bf16
+                else contextlib.nullcontext()
             )
-            txt_inputs = {k: v.to(device) for k, v in txt_inputs.items()}
-            txt_feats = _extract_feature_tensor(model.get_text_features(**txt_inputs))
-            txt_feats = F.normalize(txt_feats, p=2, dim=-1).cpu().numpy().astype(np.float32)
-            txt_chunks.append(txt_feats)
+            with autocast_ctx:
+                img_inputs = processor(images=batch_imgs, return_tensors="pt")
+                img_inputs = {k: v.to(device) for k, v in img_inputs.items()}
+                img_feats = _extract_feature_tensor(model.get_image_features(**img_inputs))
+                img_norm = F.normalize(img_feats.float(), p=2, dim=-1)
+                img_chunks.append(img_norm.cpu().numpy().astype(np.float32))
+
+                txt_inputs = processor(
+                    text=batch_titles,
+                    padding="max_length",
+                    max_length=64,
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                txt_inputs = {k: v.to(device) for k, v in txt_inputs.items()}
+                txt_feats = _extract_feature_tensor(model.get_text_features(**txt_inputs))
+                txt_norm = F.normalize(txt_feats.float(), p=2, dim=-1)
+                txt_chunks.append(txt_norm.cpu().numpy().astype(np.float32))
+
+            if end == n_total or step_idx % 40 == 0:
+                print(f"[extract_siglip2_embeddings] encoded {end}/{n_total} items", flush=True)
 
     item_img = l2_normalize(np.vstack(img_chunks))
     item_txt = l2_normalize(np.vstack(txt_chunks))
@@ -638,6 +718,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-batch-hard-negs", type=int, default=32)
+    parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--grad-checkpointing", action="store_true", default=False)
     parser.add_argument("--dry-run", action="store_true", default=False)
     parser.add_argument(
@@ -676,7 +758,9 @@ def main() -> None:
         batch_size=args.batch_size,
         learning_rate=args.lr,
         max_steps=args.max_steps,
+        max_batch_hard_negs=args.max_batch_hard_negs,
         grad_checkpointing=args.grad_checkpointing,
+        log_every=args.log_every,
         push_to_hub=args.push_to_hub,
     )
     print(f"Saved merged SigLIP 2 model to: {out_dir}")
