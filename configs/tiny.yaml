@@ -1,0 +1,73 @@
+profile: tiny
+seed: 42
+artifacts_dir: artifacts/tiny
+
+data:
+  dataset_id: McAuley-Lab/Amazon-Reviews-2023
+  subcategory: Clothing_Shoes_and_Jewelry
+  image_size: 224
+  min_rating_positive: 4.0
+  k_core: 3
+  target_num_items: 500
+  target_num_users: 200
+  cold_test_item_ratio: 0.10
+  long_tail_quantile: 0.80
+  bayes_prior_m: 5.0
+
+splits:
+  train_s1: 0.70
+  train_s2: 0.10
+  val: 0.10
+  test: 0.10
+
+ptbr_queries:
+  mode: dictionary_template
+  train_queries: 300
+  val_queries: 60
+  test_queries: 60
+  enforce_item_disjoint_splits: true
+
+stage1:
+  base_model_id: google/siglip2-base-patch16-224
+  embedding_dim: 768
+  pair_mode: item_transition
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  num_hard_negatives_category: 2
+  num_hard_negatives_zeroshot: 2
+  fusion_alpha_default: 0.55
+  inference_history_decay: 0.75
+  inference_query_beta: 0.60
+  faiss_top_k: 100
+
+stage2:
+  model_type: lightgbm_lambdarank
+  top_k_candidates: 100
+  num_leaves: 15
+  learning_rate: 0.05
+  n_estimators: 50
+
+eval:
+  ks:
+    - 10
+    - 50
+  bootstrap_samples: 200
+  baselines:
+    - popularity
+    - bm25
+    - als
+    - ease
+    - siglip2_zeroshot
+    - marqo_fashionsiglip_zeroshot
+  ablations:
+    - siglip2_ft_text
+    - siglip2_ft_image
+    - siglip2_ft_multimodal_no_hn
+    - siglip2_ft_multimodal_hn_ptbr
+    - two_stage_complete
+
+hf_hub:
+  dataset_repo_id: pedrohbenetton/fashion-recsys-amazon23-multimodal
+  model_repo_id: pedrohbenetton/siglip2-fashion-recsys-multilingual
+  space_repo_id: pedrohbenetton/fashion-recsys-two-stage-demo

@@ -1,0 +1,157 @@
+"""Closed-form EASE^R baseline fitted strictly on ``train_s1`` interactions."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+from src.contracts import CollaborativeScoreProvider, validate_catalog_df, validate_interactions_df
+from src.eval.metrics import top_k_from_scores
+
+
+class EASEBaseline:
+    """Closed-form EASE^R (``B = I - P / diag(P)`` with zero diagonal) on ``train_s1``."""
+
+    name: str = "ease"
+
+    def __init__(self, name: str = "ease", reg_lambda: float = 250.0) -> None:
+        if reg_lambda <= 0.0:
+            raise ValueError(f"reg_lambda must be > 0, got {reg_lambda}")
+        self.name = name
+        self.reg_lambda = float(reg_lambda)
+        self.num_items: int = 0
+        self._warm_item_mask: np.ndarray = np.zeros(0, dtype=bool)
+        self._B: np.ndarray | None = None
+
+    def fit(
+        self,
+        catalog_df: pd.DataFrame,
+        interactions_df: pd.DataFrame,
+    ) -> EASEBaseline:
+        """Compute closed-form EASE^R item-item matrix strictly from ``train_s1``."""
+        validate_catalog_df(catalog_df)
+        num_items = len(catalog_df)
+        validate_interactions_df(interactions_df, num_items=num_items)
+
+        s1 = interactions_df.loc[interactions_df["split"] == "train_s1"]
+        self.num_items = num_items
+        self._warm_item_mask = np.zeros(num_items, dtype=bool)
+
+        if len(s1) == 0:
+            self._B = np.zeros((num_items, num_items), dtype=np.float32)
+            return self
+
+        unique_users = np.sort(s1["user_idx"].unique().astype(np.int64))
+        user_to_row = {int(u): pos for pos, u in enumerate(unique_users)}
+
+        rows = s1["user_idx"].map(user_to_row).to_numpy(dtype=np.int64)
+        cols = s1["item_idx"].to_numpy(dtype=np.int64)
+        vals = np.ones(len(s1), dtype=np.float32)
+        self._warm_item_mask[cols] = True
+
+        x_csr = sp.csr_matrix((vals, (rows, cols)), shape=(len(unique_users), num_items))
+        dtype = np.float64 if num_items <= 5000 else np.float32
+        gram = (x_csr.T @ x_csr).toarray().astype(dtype)
+        diag_idx = np.arange(num_items)
+        gram[diag_idx, diag_idx] += dtype(self.reg_lambda)
+
+        prec = np.linalg.inv(gram)
+        diag_prec = np.diag(prec)
+        # B = I - P / diag(P) column-wise, with zero diagonal
+        b_mat = -prec / diag_prec[None, :]
+        np.fill_diagonal(b_mat, 0.0)
+        self._B = b_mat.astype(np.float32)
+        return self
+
+    def score_ease(
+        self,
+        history_item_idxs: Sequence[int],
+        item_idxs: np.ndarray,
+    ) -> np.ndarray:
+        """Score ``item_idxs`` given ``history_item_idxs``, returning ``np.nan`` when cold/empty."""
+        if self._B is None:
+            raise RuntimeError("EASEBaseline must be fitted before calling score_ease.")
+
+        cand = np.asarray(item_idxs, dtype=np.int64)
+        out = np.full(len(cand), np.nan, dtype=np.float32)
+        if len(cand) == 0 or len(history_item_idxs) == 0:
+            return out
+
+        warm_hist = list(
+            dict.fromkeys(
+                int(i)
+                for i in history_item_idxs
+                if 0 <= int(i) < self.num_items and self._warm_item_mask[int(i)]
+            )
+        )
+        if not warm_hist:
+            return out
+
+        in_bounds = (cand >= 0) & (cand < self.num_items)
+        valid_mask = np.zeros(len(cand), dtype=bool)
+        if np.any(in_bounds):
+            valid_mask[in_bounds] = self._warm_item_mask[cand[in_bounds]]
+
+        if not np.any(valid_mask):
+            return out
+
+        user_scores = self._B[warm_hist].sum(axis=0, dtype=np.float32)
+        out[valid_mask] = user_scores[cand[valid_mask]]
+        return out
+
+    def score_all(
+        self,
+        user_idx: int | None = None,
+        history_item_idxs: Sequence[int] = (),
+        query_text: str | None = None,
+    ) -> np.ndarray:
+        """Score every catalog item from ``history_item_idxs`` (cold items receive ``np.nan``)."""
+        del user_idx, query_text
+        all_items = np.arange(self.num_items, dtype=np.int64)
+        return self.score_ease(history_item_idxs=history_item_idxs, item_idxs=all_items)
+
+    def recommend(
+        self,
+        user_idx: int | None,
+        history_item_idxs: Sequence[int],
+        top_k: int = 50,
+        query_text: str | None = None,
+        exclude_items: set[int] | frozenset[int] | Sequence[int] | None = None,
+    ) -> np.ndarray:
+        """Return top-K EASE^R recommendations from ``history_item_idxs``."""
+        scores = self.score_all(
+            user_idx=user_idx,
+            history_item_idxs=history_item_idxs,
+            query_text=query_text,
+        )
+        return top_k_from_scores(scores, top_k=top_k, exclude_items=exclude_items)
+
+
+class CombinedCollabScoreProvider:
+    """Adapter combining ``ALSBaseline`` and ``EASEBaseline`` as ``CollaborativeScoreProvider``."""
+
+    def __init__(
+        self,
+        als_model: object | None = None,
+        ease_model: object | None = None,
+    ) -> None:
+        self.als_model = als_model
+        self.ease_model = ease_model
+
+    def score_als(self, user_idx: int | None, item_idxs: np.ndarray) -> np.ndarray:
+        if self.als_model is None:
+            return np.full(len(item_idxs), np.nan, dtype=np.float32)
+        return self.als_model.score_als(user_idx, item_idxs)  # type: ignore[attr-defined]
+
+    def score_ease(
+        self, history_item_idxs: Sequence[int], item_idxs: np.ndarray
+    ) -> np.ndarray:
+        if self.ease_model is None:
+            return np.full(len(item_idxs), np.nan, dtype=np.float32)
+        return self.ease_model.score_ease(history_item_idxs, item_idxs)  # type: ignore[attr-defined]
+
+
+assert isinstance(CombinedCollabScoreProvider(), CollaborativeScoreProvider)

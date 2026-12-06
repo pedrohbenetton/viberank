@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hf-recsys"
+version = "0.1.0"
+description = "Two-Stage Multimodal Fashion RecSys (SigLIP 2 LoRA + FAISS + LightGBM LambdaMART + Gradio 5)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=1.26,<2.2",
+    "pandas>=2.2,<3",
+    "pyarrow>=16.0",
+    "pydantic>=2.7,<3",
+    "pyyaml>=6.0",
+    "pillow>=10.0",
+    "scipy>=1.13",
+    "scikit-learn>=1.5",
+    "faiss-cpu>=1.8",
+    "lightgbm>=4.5",
+    "huggingface-hub>=0.25",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+baselines = [
+    "implicit>=0.7.2",
+    "rank-bm25>=0.2.2",
+]
+train = [
+    "torch>=2.4",
+    "transformers>=4.49",
+    "peft>=0.13",
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "safetensors>=0.4",
+    "sentencepiece>=0.2",
+    "protobuf>=4.25",
+    "open-clip-torch>=2.29",
+]
+space = [
+    "gradio>=5.0",
+    "plotly>=5.24",
+    "umap-learn>=0.5.6",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
