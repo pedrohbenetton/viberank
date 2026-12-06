@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "hf-recsys"
 version = "0.1.0"
 description = "Two-Stage Multimodal Fashion RecSys (SigLIP 2 LoRA + FAISS + LightGBM LambdaMART + Gradio 5)"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=1.26,<2.2",
     "pandas>=2.2,<3",
