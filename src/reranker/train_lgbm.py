@@ -222,6 +222,7 @@ def train_reranker(
         collab_provider=collab_provider,
     )
 
+    print("[train_lgbm] Building out-of-time train_s2 ranking groups...", flush=True)
     X_train, y_train, train_groups = _build_ranking_dataset(
         interactions_df=interactions_df,
         target_split="train_s2",
@@ -248,6 +249,11 @@ def train_reranker(
         ensure_positive_for_empty=False,
     )
 
+    print(
+        f"[train_lgbm] Fitting LambdaMART on {len(train_groups)} train groups "
+        f"({len(X_train)} rows) & {len(val_groups)} val groups...",
+        flush=True,
+    )
     ranker = lgb.LGBMRanker(
         objective="lambdarank",
         metric="ndcg",
@@ -268,8 +274,7 @@ def train_reranker(
         "group": train_groups,
     }
     if val_groups:
-        fit_kwargs["eval_X"] = X_val[list(RERANKER_FEATURE_NAMES)]
-        fit_kwargs["eval_y"] = y_val
+        fit_kwargs["eval_set"] = [(X_val[list(RERANKER_FEATURE_NAMES)], y_val)]
         fit_kwargs["eval_group"] = [val_groups]
         fit_kwargs["eval_at"] = [10]
         fit_kwargs["callbacks"] = [lgb.early_stopping(stopping_rounds=25, verbose=False)]

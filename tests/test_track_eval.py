@@ -404,3 +404,14 @@ def test_run_benchmark_end_to_end_into_tmp_path(tmp_path: Path) -> None:
     )
     assert ts_report.run_name == "two_stage_complete"
     assert ts_report.slices["overall"].num_queries > 0
+
+    # Verify --resume reuses cached metrics_popularity.json without error
+    resumed = run_benchmark(
+        config=cfg,
+        split="test",
+        baselines=["popularity"],
+        output_dir=tmp_path,
+        resume=True,
+    )
+    assert len(resumed) == 1
+    assert resumed[0].run_name == "popularity"

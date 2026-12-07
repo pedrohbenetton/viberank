@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -70,11 +71,13 @@ class TwoStageEvalRecommender:
         cfg: ProjectConfig,
         stage1_run: str,
         extractor: SigLIP2Extractor | None = None,
+        use_collab_features: bool = False,
     ) -> None:
         self.name = name
         self.cfg = cfg
         self.stage1_run = stage1_run
         self.extractor = extractor
+        self.use_collab_features = use_collab_features
         self._num_items: int = 0
         self._item_fused: np.ndarray | None = None
         self._faiss_index: faiss.Index | None = None
@@ -97,10 +100,11 @@ class TwoStageEvalRecommender:
         self._item_fused = item_fused
         self._faiss_index = faiss.read_index(str(emb_dir / "faiss.index"))
 
-        # Fit collaborative providers strictly on train_s1 to match serving/training parity.
-        als_model = ALSBaseline(random_state=self.cfg.seed).fit(catalog_df, interactions_df)
-        ease_model = EASEBaseline().fit(catalog_df, interactions_df)
-        collab = CombinedCollabScoreProvider(als_model=als_model, ease_model=ease_model)
+        collab = None
+        if self.use_collab_features:
+            als_model = ALSBaseline(random_state=self.cfg.seed).fit(catalog_df, interactions_df)
+            ease_model = EASEBaseline().fit(catalog_df, interactions_df)
+            collab = CombinedCollabScoreProvider(als_model=als_model, ease_model=ease_model)
 
         self._feature_extractor = SharedFeatureExtractor(
             catalog_df=catalog_df,
@@ -357,6 +361,7 @@ def run_benchmark(
     stub_run: str | None = None,
     stage1_run: str | None = None,
     include_ablations: bool = False,
+    resume: bool = False,
     top_k: int | None = None,
 ) -> list[EvalReport]:
     """Run selected baselines on ``config.paths`` and emit JSON + Markdown outputs."""
@@ -387,7 +392,16 @@ def run_benchmark(
     eval_top_k = int(top_k) if top_k is not None else max([50, *config.eval.ks])
 
     reports: list[EvalReport] = []
-    for name in requested_names:
+    total_models = len(requested_names)
+    for idx, name in enumerate(requested_names, start=1):
+        metrics_path = out_dir / f"metrics_{name}.json"
+        if resume and metrics_path.exists():
+            cached_rep = EvalReport.model_validate_json(metrics_path.read_text(encoding="utf-8"))
+            if cached_rep.split == split:
+                print(f"[benchmark] ({idx}/{total_models}) Resuming cached {name}", flush=True)
+                reports.append(cached_rep)
+                continue
+
         model = _build_baseline(
             name=name,
             cfg=config,
@@ -398,6 +412,8 @@ def run_benchmark(
         if model is None:
             continue
 
+        t0 = time.perf_counter()
+        print(f"[benchmark] ({idx}/{total_models}) Evaluating {name}...", flush=True)
         if isinstance(model, ZeroShotVLMBaseline):
             emb_dir = paths.embeddings_dir(name)
             if not emb_dir.exists() and stub_run:
@@ -425,9 +441,14 @@ def run_benchmark(
             run_name=name,
         )
         reports.append(report)
-
-        metrics_path = out_dir / f"metrics_{name}.json"
         metrics_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        dt = time.perf_counter() - t0
+        ov = report.slices["overall"]
+        print(
+            f"[benchmark] ({idx}/{total_models}) Done {name} in {dt:.1f}s | "
+            f"Overall NDCG@10={ov.ndcg_at_10:.4f} | Recall@10={ov.recall_at_10:.4f}",
+            flush=True,
+        )
 
     md_table = format_markdown_table(reports)
     md_path = out_dir / f"benchmark_{split}.md"
@@ -464,6 +485,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=False,
         help="Include config.eval.ablations alongside config.eval.baselines.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Reuse existing metrics_<run>.json in output-dir when split matches.",
+    )
     parser.add_argument("--top-k", type=int, default=None)
     args = parser.parse_args(argv)
 
@@ -477,6 +504,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         stub_run=args.stub_run,
         stage1_run=args.stage1_run,
         include_ablations=args.include_ablations,
+        resume=args.resume,
         top_k=args.top_k,
     )
     print(format_markdown_table(reports))
