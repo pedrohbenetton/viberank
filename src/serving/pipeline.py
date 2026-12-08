@@ -157,11 +157,11 @@ class LexicalCatalogQueryEncoder:
 
         self._fallback_vec = l2_normalize(item_txt_emb.mean(axis=0))
 
-    def encode(self, query_text: str) -> np.ndarray:
-        """Encode a PT-BR or EN query string into an L2-normalized embedding."""
+    def encode_with_match(self, query_text: str) -> tuple[np.ndarray, bool]:
+        """Encode a PT-BR or EN query string and report whether catalog tokens matched."""
         raw_tokens = _tokenize(query_text)
         if not raw_tokens:
-            return self._fallback_vec.copy()
+            return self._fallback_vec.copy(), False
 
         expanded_tokens: set[str] = set(raw_tokens)
         normalized_phrase = " ".join(raw_tokens)
@@ -182,13 +182,18 @@ class LexicalCatalogQueryEncoder:
 
         positive_idxs = np.where(scores > 0)[0]
         if len(positive_idxs) == 0:
-            return self._fallback_vec.copy()
+            return self._fallback_vec.copy(), False
 
         top_k = min(20, len(positive_idxs))
         top_order = positive_idxs[np.argsort(-scores[positive_idxs])[:top_k]]
         weights = np.square(scores[top_order]).astype(np.float32)
         centroid = (self.item_txt_emb[top_order] * weights[:, None]).sum(axis=0)
-        return l2_normalize(centroid)
+        return l2_normalize(centroid), True
+
+    def encode(self, query_text: str) -> np.ndarray:
+        """Encode a PT-BR or EN query string into an L2-normalized embedding."""
+        vec, _ = self.encode_with_match(query_text)
+        return vec
 
 
 class VisualColorFallbackEncoder:
@@ -494,15 +499,24 @@ class TwoStageEngine:
                 logger.info("torch/transformers unavailable; using local fallback encoders.")
                 self._siglip2 = None
 
-        self.query_encoder: QueryEncoder = (
-            query_encoder
-            if query_encoder is not None
-            else (
-                self._siglip2.encode_text
-                if self._siglip2 is not None
-                else self._lexical_encoder.encode
-            )
-        )
+        if query_encoder is not None:
+            self.query_encoder: QueryEncoder = query_encoder
+        elif self._siglip2 is not None and encoder_mode == "auto":
+            siglip2_ref = self._siglip2
+            lex_ref = self._lexical_encoder
+
+            def _hybrid_text_encode(query_text: str) -> np.ndarray:
+                sig_vec = siglip2_ref.encode_text(query_text)
+                lex_vec, has_match = lex_ref.encode_with_match(query_text)
+                if has_match:
+                    return l2_normalize(0.45 * sig_vec + 0.55 * lex_vec)
+                return sig_vec
+
+            self.query_encoder = _hybrid_text_encode
+        elif self._siglip2 is not None:
+            self.query_encoder = self._siglip2.encode_text
+        else:
+            self.query_encoder = self._lexical_encoder.encode
         self.image_encoder: ImageEncoder = (
             image_encoder
             if image_encoder is not None
@@ -542,6 +556,8 @@ class TwoStageEngine:
         paths = cfg.paths
         if hf_repo_id is not None and not paths.catalog_path.exists():
             paths = _download_hf_artifacts(repo_id=hf_repo_id, run_name=run_name)
+        if hf_repo_id is not None and "siglip2_model_id" not in kwargs:
+            kwargs["siglip2_model_id"] = hf_repo_id
         return cls(
             paths=paths,
             run_name=run_name,
@@ -566,6 +582,8 @@ class TwoStageEngine:
             cache_dir=cache_dir,
             repo_type=repo_type,
         )
+        if "siglip2_model_id" not in kwargs:
+            kwargs["siglip2_model_id"] = repo_id
         return cls(paths=paths, run_name=run_name, **kwargs)
 
     def _encode_query_signal(

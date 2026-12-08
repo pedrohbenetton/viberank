@@ -287,6 +287,7 @@ def test_documentation_files_present_and_complete() -> None:
     assert "license: apache-2.0" in model_card
     assert "base_model: google/siglip2-base-patch16-224" in model_card
     assert "AutoModel.from_pretrained" in model_card
+    assert "TBD" not in model_card
     for name in (
         "popularity",
         "bm25",
@@ -306,8 +307,52 @@ def test_documentation_files_present_and_complete() -> None:
     assert "```mermaid" in readme_en
     assert "--profile tiny" in readme_en or "configs/tiny.yaml" in readme_en
     assert "LightGBM" in readme_en
+    assert "TBD" not in readme_en
 
     # README_PTBR.md checks
     assert "Dois Estágios" in readme_pt
     assert "zero vazamento" in readme_pt.lower() or "zero-leakage" in readme_pt.lower()
     assert "TreeSHAP" in readme_pt
+    assert "two_stage_complete" in readme_pt
+
+
+def test_umap_sampling_and_deploy_space_bundle(tmp_path: Path) -> None:
+    from scripts.deploy_hf import stage_space_bundle
+
+    engine = TwoStageEngine.from_config(
+        "configs/tiny.yaml",
+        run_name="tiny_stub",
+        use_reranker=False,
+    )
+    resp = engine.recommend(
+        history_item_idxs=[0, 1],
+        query_text="tênis minimalista branco casual",
+        top_k=5,
+    )
+    fig = build_umap_figure(engine, resp, history_item_idxs=[0, 1], max_bg_points=100)
+    assert isinstance(fig, go.Figure)
+    cat_names = set(engine.umap_df["cluster_label"].astype(str).unique())
+    bg_total = sum(len(trace.x) for trace in fig.data if trace.name in cat_names)
+    assert bg_total == 100
+    assert "Top-K Recs" in [trace.name for trace in fig.data]
+    assert "User Trajectory" in [trace.name for trace in fig.data]
+
+    # Verify deploy_hf staging bundle contents and zero artifacts leakage
+    bundle_dir = tmp_path / "space_bundle"
+    manifest = stage_space_bundle(Path(".").resolve(), bundle_dir)
+    for expected in (
+        "README.md",
+        "app.py",
+        "requirements.txt",
+        "configs/full.yaml",
+        "space/__init__.py",
+        "space/app.py",
+        "space/theme.css",
+        "src/contracts.py",
+        "src/data/ptbr_generator.py",
+        "src/reranker/features.py",
+        "src/serving/pipeline.py",
+    ):
+        assert expected in manifest
+        assert (bundle_dir / expected).is_file()
+    assert not (bundle_dir / "artifacts").exists()

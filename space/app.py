@@ -107,17 +107,25 @@ def build_umap_figure(
     engine: TwoStageEngine,
     response: RecommendationResponse,
     history_item_idxs: Sequence[int] = (),
+    max_bg_points: int = 3000,
 ) -> go.Figure:
     """Render 2D UMAP catalog map with Top-K recommendations and moving user trajectory."""
     fig = go.Figure()
     umap_df = engine.umap_df
     cat_df = engine.catalog_df
 
-    categories = list(dict.fromkeys(umap_df["cluster_label"].astype(str).tolist()))
+    if len(umap_df) > max_bg_points > 0:
+        rng = np.random.default_rng(42)
+        sample_idx = np.sort(rng.choice(len(umap_df), size=int(max_bg_points), replace=False))
+        plot_umap_df = umap_df.iloc[sample_idx]
+    else:
+        plot_umap_df = umap_df
+
+    categories = list(dict.fromkeys(plot_umap_df["cluster_label"].astype(str).tolist()))
     for idx, cat_name in enumerate(categories):
-        mask = umap_df["cluster_label"].astype(str) == cat_name
-        sub_u = umap_df.loc[mask]
-        sub_c = cat_df.loc[sub_u["item_idx"].to_numpy(dtype=np.int64)]
+        mask = plot_umap_df["cluster_label"].astype(str) == cat_name
+        sub_u = plot_umap_df.loc[mask]
+        sub_c = cat_df.iloc[sub_u["item_idx"].to_numpy(dtype=np.int64)]
         color = CATEGORY_PALETTE.get(
             cat_name, FALLBACK_PALETTE[idx % len(FALLBACK_PALETTE)]
         )
@@ -649,9 +657,17 @@ def create_demo(
 
 
 def main() -> None:
-    config_path = os.environ.get("RECSYS_CONFIG", "configs/tiny.yaml")
-    run_name = os.environ.get("RECSYS_RUN_NAME", "tiny_stub")
-    hf_repo_id = os.environ.get("RECSYS_HF_REPO_ID") or None
+    has_env_override = any(
+        os.environ.get(k) for k in ("RECSYS_CONFIG", "RECSYS_RUN_NAME", "RECSYS_HF_REPO_ID")
+    )
+    if has_env_override or Path("artifacts/tiny/catalog.parquet").exists():
+        config_path = os.environ.get("RECSYS_CONFIG", "configs/tiny.yaml")
+        run_name = os.environ.get("RECSYS_RUN_NAME", "tiny_stub")
+        hf_repo_id = os.environ.get("RECSYS_HF_REPO_ID") or None
+    else:
+        config_path = "configs/full.yaml"
+        run_name = "siglip2_ft_multimodal_hn_ptbr"
+        hf_repo_id = "pedrohbenetton/siglip2-fashion-recsys-multilingual"
     demo = create_demo(config_path=config_path, run_name=run_name, hf_repo_id=hf_repo_id)
     css_text = _load_theme_css()
     light_theme = gr.themes.Soft(primary_hue="stone", neutral_hue="stone")
