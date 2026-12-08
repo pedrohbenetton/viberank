@@ -10,9 +10,11 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -95,17 +97,18 @@ def _build_ptbr_to_en_lexicon() -> dict[str, list[str]]:
 
     # Extra common PT-BR fashion synonyms
     extras = {
-        "tenis": ["sneaker", "sneakers", "running", "casual", "footwear"],
-        "bota": ["boot", "boots", "chelsea", "footwear"],
-        "botas": ["boot", "boots", "chelsea", "footwear"],
-        "jaqueta": ["jacket", "outerwear"],
-        "casaco": ["coat", "jacket", "outerwear"],
-        "moletom": ["hoodie", "tops"],
-        "camisa": ["shirt", "tops"],
-        "camiseta": ["shirt", "tops"],
-        "vestido": ["dress", "dresses"],
-        "bolsa": ["bag", "crossbody", "accessories"],
-        "cinto": ["belt", "accessories"],
+        "tenis": ["sneaker", "sneakers", "shoes", "running", "footwear"],
+        "bota": ["boot", "boots", "bootie", "chelsea", "shoes", "footwear"],
+        "botas": ["boot", "boots", "bootie", "chelsea", "shoes", "footwear"],
+        "jaqueta": ["jacket", "jackets", "coat", "coats", "outerwear"],
+        "casaco": ["coat", "coats", "jacket", "jackets", "outerwear"],
+        "moletom": ["hoodie", "hoodies", "sweatshirt", "tops"],
+        "camisa": ["shirt", "shirts", "tops"],
+        "camiseta": ["shirt", "tee", "tshirt", "tops"],
+        "vestido": ["dress", "dresses", "midi", "maxi"],
+        "bolsa": ["bag", "bags", "handbag", "handbags", "crossbody", "purse", "tote"],
+        "boho": ["boho", "bohemian", "floral", "maxi", "midi"],
+        "cinto": ["belt", "belts", "accessories"],
         "preto": ["black"],
         "preta": ["black"],
         "branco": ["white"],
@@ -123,7 +126,7 @@ def _build_ptbr_to_en_lexicon() -> dict[str, list[str]]:
         "algodao": ["cotton"],
         "la": ["wool"],
         "trico": ["knit"],
-        "jeans": ["denim"],
+        "jeans": ["denim", "jeans"],
         "esportivo": ["running", "athleisure", "activewear", "training"],
         "esportiva": ["running", "athleisure", "activewear", "training"],
         "alfaiataria": ["tailored", "oxford", "blazer"],
@@ -136,10 +139,11 @@ def _build_ptbr_to_en_lexicon() -> dict[str, list[str]]:
 
 
 class LexicalCatalogQueryEncoder:
-    """Deterministic CPU-friendly PT-BR/EN query encoder using catalog text embeddings.
+    """Deterministic CPU-friendly PT-BR/EN query encoder using catalog fused embeddings.
 
-    Expands Portuguese and English fashion terms and computes a weighted L2-normalized
-    centroid over matching catalog items' text embeddings.
+    Expands Portuguese and English fashion terms per token group, weights matches by
+    inverse document frequency (IDF) across the catalog, and computes a weighted
+    L2-normalized centroid over top matching catalog items' embeddings.
     """
 
     def __init__(self, catalog_df: pd.DataFrame, item_txt_emb: np.ndarray) -> None:
@@ -147,14 +151,22 @@ class LexicalCatalogQueryEncoder:
         self._lexicon = _build_ptbr_to_en_lexicon()
         self._item_token_sets: list[set[str]] = []
         self._item_cat_sets: list[set[str]] = []
+        df_counts: Counter[str] = Counter()
 
         for row in catalog_df.itertuples(index=False):
             title_toks = set(_tokenize(str(row.title)))
             brand_toks = set(_tokenize(str(row.brand)))
             cat_toks = set(_tokenize(f"{row.category_l2} {row.category_l3}"))
-            self._item_token_sets.append(title_toks | brand_toks | cat_toks)
+            all_toks = title_toks | brand_toks | cat_toks
+            self._item_token_sets.append(all_toks)
             self._item_cat_sets.append(cat_toks)
+            df_counts.update(all_toks)
 
+        n_docs = max(1, len(self._item_token_sets))
+        self._idf: dict[str, float] = {
+            tok: math.log((n_docs + 1.0) / (cnt + 1.0)) + 1.0
+            for tok, cnt in df_counts.items()
+        }
         self._fallback_vec = l2_normalize(item_txt_emb.mean(axis=0))
 
     def encode_with_match(self, query_text: str) -> tuple[np.ndarray, bool]:
@@ -163,30 +175,43 @@ class LexicalCatalogQueryEncoder:
         if not raw_tokens:
             return self._fallback_vec.copy(), False
 
-        expanded_tokens: set[str] = set(raw_tokens)
+        groups: list[set[str]] = []
         normalized_phrase = " ".join(raw_tokens)
         for pt_phrase, en_list in self._lexicon.items():
             if " " in pt_phrase and pt_phrase in normalized_phrase:
-                expanded_tokens.update(en_list)
+                groups.append(set(en_list))
         for tok in raw_tokens:
+            grp = {tok}
             if tok in self._lexicon:
-                expanded_tokens.update(self._lexicon[tok])
+                grp.update(self._lexicon[tok])
+            groups.append(grp)
 
+        n_groups = max(1, len(groups))
+        idf_map = self._idf
         scores = np.zeros(len(self._item_token_sets), dtype=np.float32)
+
         for idx, (toks, cat_toks) in enumerate(zip(self._item_token_sets, self._item_cat_sets)):
-            overlap = len(expanded_tokens & toks)
-            if overlap == 0:
-                continue
-            cat_bonus = 1.5 * len(expanded_tokens & cat_toks)
-            scores[idx] = float(overlap) + float(cat_bonus)
+            group_sum = 0.0
+            matched_groups = 0
+            for grp in groups:
+                hit_toks = grp & toks
+                if not hit_toks:
+                    continue
+                matched_groups += 1
+                best_tok = max(idf_map.get(t, 1.0) for t in hit_toks)
+                hit_cat = grp & cat_toks
+                best_cat = max((idf_map.get(t, 1.0) for t in hit_cat), default=0.0)
+                group_sum += best_tok + 1.5 * best_cat
+            if matched_groups > 0:
+                scores[idx] = float(group_sum * (matched_groups / n_groups))
 
         positive_idxs = np.where(scores > 0)[0]
         if len(positive_idxs) == 0:
             return self._fallback_vec.copy(), False
 
-        top_k = min(20, len(positive_idxs))
+        top_k = min(15, len(positive_idxs))
         top_order = positive_idxs[np.argsort(-scores[positive_idxs])[:top_k]]
-        weights = np.square(scores[top_order]).astype(np.float32)
+        weights = np.power(scores[top_order], 3).astype(np.float32)
         centroid = (self.item_txt_emb[top_order] * weights[:, None]).sum(axis=0)
         return l2_normalize(centroid), True
 
@@ -478,7 +503,7 @@ class TwoStageEngine:
         )
 
         # 8. Pluggable encoders (SigLIP 2 when real embeddings + torch/transformers, else fallback)
-        self._lexical_encoder = LexicalCatalogQueryEncoder(self.catalog_df, self.item_txt_emb)
+        self._lexical_encoder = LexicalCatalogQueryEncoder(self.catalog_df, self.item_fused_emb)
         self._visual_fallback = VisualColorFallbackEncoder(self.catalog_df, self.item_img_emb)
         self._siglip2: LazySigLIP2Encoder | None = None
 

@@ -1,4 +1,4 @@
-"""Stage and publish the VibeRank Model Card & Gradio 6 Space to Hugging Face Hub."""
+"""Stage and publish the VibeRank Model Card & HF Space (free Static by default) to HF Hub."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
+
+from scripts.build_static_space import build_static_space
 
 MODEL_REPO_ID = "pedrohbenetton/siglip2-fashion-recsys-multilingual"
 SPACE_REPO_ID = "pedrohbenetton/fashion-recsys-two-stage-demo"
@@ -91,7 +94,7 @@ SPACE_REQUIRED_FILES: tuple[str, ...] = (
 
 
 def stage_space_bundle(repo_root: Path, staging_dir: Path) -> list[str]:
-    """Assemble a minimal, self-contained HF Space directory into ``staging_dir``."""
+    """Assemble a minimal, self-contained Gradio Space directory into ``staging_dir``."""
     repo_root = Path(repo_root).resolve()
     staging_dir = Path(staging_dir).resolve()
     if staging_dir.exists():
@@ -147,13 +150,15 @@ def deploy(
     repo_root: Path,
     model_repo_id: str = MODEL_REPO_ID,
     space_repo_id: str = SPACE_REPO_ID,
+    sdk: Literal["static", "gradio"] = "static",
+    source: Literal["hf", "tiny"] = "hf",
     dry_run: bool = False,
     skip_model_card: bool = False,
     skip_space: bool = False,
     staging_dir: Path | None = None,
     token: str | None = None,
 ) -> None:
-    """Publish ``MODEL_CARD.md`` and/or the staged Gradio 6 Space to Hugging Face Hub."""
+    """Publish ``MODEL_CARD.md`` and/or the staged Space (Static by default) to Hugging Face Hub."""
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if staging_dir is None:
         temp_ctx = tempfile.TemporaryDirectory(prefix="viberank_space_")
@@ -162,14 +167,25 @@ def deploy(
         active_staging = Path(staging_dir)
 
     try:
-        manifest = stage_space_bundle(repo_root=repo_root, staging_dir=active_staging)
-        total_bytes = sum((active_staging / rel).stat().st_size for rel in manifest)
-        print(
-            f"Staged Space bundle ({len(manifest)} files, {total_bytes / 1024:.1f} KB) "
-            f"at {active_staging}:"
-        )
-        for rel in manifest:
-            print(f"  - {rel}")
+        if not skip_space:
+            if sdk == "static":
+                summary = build_static_space(
+                    repo_root=repo_root,
+                    output_dir=active_staging,
+                    source=source,
+                    model_repo_id=model_repo_id,
+                )
+                print(
+                    f"Staged FREE Static Space ({summary['num_items']} items, "
+                    f"{summary['num_thumbs']} thumbs, {summary['total_kb']} KB) at {active_staging}"
+                )
+            else:
+                manifest = stage_space_bundle(repo_root=repo_root, staging_dir=active_staging)
+                total_bytes = sum((active_staging / rel).stat().st_size for rel in manifest)
+                print(
+                    f"Staged Gradio Space bundle ({len(manifest)} files, "
+                    f"{total_bytes / 1024:.1f} KB) at {active_staging}"
+                )
 
         if dry_run:
             print("[dry-run] Skipping Hugging Face Hub uploads.")
@@ -199,7 +215,7 @@ def deploy(
                 api.create_repo(
                     repo_id=space_repo_id,
                     repo_type="space",
-                    space_sdk="gradio",
+                    space_sdk=sdk,
                     exist_ok=True,
                 )
                 api.upload_folder(
@@ -207,13 +223,13 @@ def deploy(
                     repo_id=space_repo_id,
                     repo_type="space",
                     delete_patterns=["*"],
-                    commit_message="Deploy VibeRank Two-Stage Gradio 6 Space",
+                    commit_message=f"Deploy VibeRank {sdk} Space",
                 )
             except Exception as exc:
                 print(
-                    f"ERROR deploying HF Space '{space_repo_id}': {exc}\n"
+                    f"ERROR deploying HF Space '{space_repo_id}' (sdk={sdk}): {exc}\n"
                     "If using a fine-grained HF token, ensure it has 'Write' permission on "
-                    "Spaces / repositories (or create the Space manually and re-run)."
+                    "Spaces / repositories."
                 )
                 raise
             print(f"Deployed HF Space: https://huggingface.co/spaces/{space_repo_id}")
@@ -224,8 +240,10 @@ def deploy(
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Deploy VibeRank Model Card and Gradio 6 Space to Hugging Face Hub."
+        description="Deploy VibeRank Model Card and HF Space (free Static by default)."
     )
+    parser.add_argument("--sdk", choices=("static", "gradio"), default="static")
+    parser.add_argument("--source", choices=("hf", "tiny"), default="hf")
     parser.add_argument("--dry-run", action="store_true", help="Stage bundle without uploading.")
     parser.add_argument("--skip-model-card", action="store_true", help="Skip MODEL_CARD.md upload.")
     parser.add_argument("--skip-space", action="store_true", help="Skip Space upload.")
@@ -240,6 +258,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         repo_root=repo_root,
         model_repo_id=args.model_repo_id,
         space_repo_id=args.space_repo_id,
+        sdk=args.sdk,
+        source=args.source,
         dry_run=args.dry_run,
         skip_model_card=args.skip_model_card,
         skip_space=args.skip_space,

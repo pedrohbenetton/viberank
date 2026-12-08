@@ -356,3 +356,33 @@ def test_umap_sampling_and_deploy_space_bundle(tmp_path: Path) -> None:
         assert expected in manifest
         assert (bundle_dir / expected).is_file()
     assert not (bundle_dir / "artifacts").exists()
+
+
+def test_build_static_space_tiny_offline(tmp_path: Path) -> None:
+    from scripts.build_static_space import build_static_space
+
+    out_dir = tmp_path / "static_space"
+    summary = build_static_space(
+        repo_root=Path(".").resolve(),
+        output_dir=out_dir,
+        source="tiny",
+        max_items=60,
+        max_umap_bg=120,
+    )
+    assert summary["num_items"] == 60
+    assert summary["num_thumbs"] == 60
+    assert summary["num_presets"] == 1 + len(EXAMPLE_QUERIES)
+
+    readme = (out_dir / "README.md").read_text(encoding="utf-8")
+    assert "sdk: static" in readme
+    assert "app_file: index.html" in readme
+    for rel in ("index.html", "styles.css", "app.js", "data/demo_data.json"):
+        assert (out_dir / rel).is_file()
+
+    payload = json.loads((out_dir / "data" / "demo_data.json").read_text(encoding="utf-8"))
+    assert len(payload["items"]) == 60
+    assert len(payload["umap_bg"]) == 120
+    assert "" in payload["presets"]
+    assert EXAMPLE_QUERIES[0] in payload["presets"]
+    assert len(payload["lexicon"]) > 0
+    assert len(list((out_dir / "thumbs").glob("*.jpg"))) == 60

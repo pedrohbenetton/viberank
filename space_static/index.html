@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VibeRank — Two-Stage Multimodal Fashion RecSys</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="editorial-hero">
+      <div class="eyebrow">Two-Stage Multimodal Recommender &amp; Pipeline X-Ray</div>
+      <h1>VibeRank — Bilingual Fashion Discovery (PT-BR / EN)</h1>
+      <p>
+        Stage 1 retrieves semantic candidates via fine-tuned <b>SigLIP 2 LoRA</b> fused embeddings
+        indexed in <b>FAISS</b>; Stage 2 reranks with out-of-time <b>LightGBM LambdaMART</b> and
+        explains every move via real-time <b>TreeSHAP</b> contributions.
+      </p>
+      <div class="editorial-pill-row">
+        <span class="editorial-pill" id="pill-catalog-count">24,767 Catalog Items</span>
+        <span class="editorial-pill">SigLIP 2 LoRA (Merged) + FAISS</span>
+        <span class="editorial-pill">LightGBM LambdaMART + TreeSHAP</span>
+        <span class="editorial-pill">Zero-Leakage 4-Way Temporal Split</span>
+        <a class="editorial-pill pill-link" href="https://huggingface.co/pedrohbenetton/siglip2-fashion-recsys-multilingual" target="_blank" rel="noopener">HF Model ↗</a>
+        <a class="editorial-pill pill-link" href="https://huggingface.co/datasets/pedrohbenetton/fashion-recsys-amazon23-multimodal" target="_blank" rel="noopener">HF Dataset ↗</a>
+        <a class="editorial-pill pill-link" href="https://github.com/pedrohbenetton/viberank" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </header>
+
+    <nav class="view-tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="view-tab active" data-view="storefront" role="tab" aria-selected="true">
+        Storefront &amp; Pipeline X-Ray
+      </button>
+      <button class="view-tab" data-view="benchmark" role="tab" aria-selected="false">
+        Full-Catalog Benchmark (11 Models)
+      </button>
+    </nav>
+
+    <main id="view-storefront" class="view-panel active">
+      <section class="search-panel">
+        <div class="search-row">
+          <div class="search-input-wrap">
+            <label class="field-label" for="query-input">Vibe Search (PT-BR or EN)</label>
+            <input
+              id="query-input"
+              type="text"
+              placeholder="Ex: tênis minimalista branco casual / tailored black leather boots..."
+              autocomplete="off"
+            />
+          </div>
+          <div class="search-actions">
+            <button id="search-btn" class="btn-primary" type="button">Search</button>
+            <button id="clear-btn" class="btn-secondary" type="button">Clear Session</button>
+          </div>
+        </div>
+        <div class="chip-bar" id="chip-bar"></div>
+        <div class="session-strip" id="session-strip">
+          <span class="session-label">Active Session:</span>
+          <span class="session-pill muted">Cold start — click any card or search a PT-BR/EN vibe</span>
+        </div>
+      </section>
+
+      <section class="main-grid">
+        <div class="gallery-column">
+          <div class="gallery-heading">
+            <span>Recommended Collection</span>
+            <span class="gallery-sub" id="gallery-sub">Click any item to refine session</span>
+          </div>
+          <div class="gallery-grid" id="gallery-grid">
+            <div class="loading-box">Loading model catalog snapshot...</div>
+          </div>
+        </div>
+        <aside class="xray-column">
+          <div id="xray-panel" class="xray-wrapper">
+            <div class="loading-box">Loading Pipeline X-Ray...</div>
+          </div>
+        </aside>
+      </section>
+
+      <section class="umap-section">
+        <div id="umap-chart" class="plotly-box umap-box"></div>
+      </section>
+    </main>
+
+    <main id="view-benchmark" class="view-panel" hidden>
+      <section class="bench-summary-grid">
+        <article class="insight-card">
+          <div class="insight-kicker">Warm vs Cold-Start</div>
+          <h3>+87% Cold Recall Lift</h3>
+          <p>
+            Collaborative baselines (<code>popularity</code>, <code>als</code>, <code>ease</code>)
+            score <b>0.0000</b> on unseen cold items, while multimodal LoRA
+            (<code>siglip2_ft_multimodal_no_hn</code>) jumps Cold Recall@10 from
+            <code>0.0030 → 0.0056</code> and covers <b>88.5%</b> of the 24,767-item catalog.
+          </p>
+        </article>
+        <article class="insight-card">
+          <div class="insight-kicker">Stage 2 LambdaMART</div>
+          <h3>+53% Overall NDCG@10</h3>
+          <p>
+            Adding out-of-time <code>LightGBM LambdaMART</code> (<code>two_stage_complete</code>)
+            lifts Overall NDCG@10 from <code>0.0030 → 0.0046</code> and Warm NDCG@10 by
+            <b>+83%</b> (<code>0.0030 → 0.0055</code>) at <b>15.33 ms P50</b> E2E latency.
+          </p>
+        </article>
+        <article class="insight-card">
+          <div class="insight-kicker">Honest Ablation Insight</div>
+          <h3>Hard Negatives &amp; PT-BR Drift</h3>
+          <p>
+            Visually close hard negatives collide with valid fashion substitutes
+            (<code>no_hn</code> Recall@50 <code>0.0183</code> vs <code>0.0113</code>), and a
+            2.2% PT-BR pair ratio drifts cross-lingual zero-shot alignment—mitigated in serving via
+            hybrid PT-BR/EN lexicon grounding.
+          </p>
+        </article>
+      </section>
+
+      <section class="bench-chart-card">
+        <div id="bench-chart" class="plotly-box bench-box"></div>
+      </section>
+
+      <section class="bench-table-card">
+        <div class="gallery-heading">
+          <span>Full-Catalog Evaluation Table (Amazon 2023 · Test Split · 24,767 Items)</span>
+          <span class="gallery-sub">Exact metrics from Hugging Face Hub</span>
+        </div>
+        <div class="table-scroll">
+          <table class="bench-table" id="bench-table">
+            <thead>
+              <tr>
+                <th>Model / Variant</th>
+                <th>Overall NDCG@10</th>
+                <th>Recall@10</th>
+                <th>Recall@50</th>
+                <th>MRR@10</th>
+                <th>Warm NDCG@10</th>
+                <th>Cold Recall@10</th>
+                <th>Long-Tail NDCG@10</th>
+                <th>PT-BR Recall@10</th>
+                <th>Coverage@10</th>
+                <th>ILD@10</th>
+                <th>P50 (ms)</th>
+              </tr>
+            </thead>
+            <tbody id="bench-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
