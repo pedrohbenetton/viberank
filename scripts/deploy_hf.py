@@ -17,7 +17,7 @@ DEFAULT_RUN_NAME = "siglip2_ft_multimodal_hn_ptbr"
 SPACE_README_TEXT = f"""---
 title: VibeRank — Two-Stage Multimodal Fashion RecSys
 emoji: 👗
-colorFrom: stone
+colorFrom: gray
 colorTo: yellow
 sdk: gradio
 sdk_version: 6.33.0
@@ -195,19 +195,27 @@ def deploy(
             print(f"Updated Model Card: https://huggingface.co/{model_repo_id}")
 
         if not skip_space:
-            api.create_repo(
-                repo_id=space_repo_id,
-                repo_type="space",
-                space_sdk="gradio",
-                exist_ok=True,
-            )
-            api.upload_folder(
-                folder_path=str(active_staging),
-                repo_id=space_repo_id,
-                repo_type="space",
-                delete_patterns=["*"],
-                commit_message="Deploy VibeRank Two-Stage Gradio 6 Space",
-            )
+            try:
+                api.create_repo(
+                    repo_id=space_repo_id,
+                    repo_type="space",
+                    space_sdk="gradio",
+                    exist_ok=True,
+                )
+                api.upload_folder(
+                    folder_path=str(active_staging),
+                    repo_id=space_repo_id,
+                    repo_type="space",
+                    delete_patterns=["*"],
+                    commit_message="Deploy VibeRank Two-Stage Gradio 6 Space",
+                )
+            except Exception as exc:
+                print(
+                    f"ERROR deploying HF Space '{space_repo_id}': {exc}\n"
+                    "If using a fine-grained HF token, ensure it has 'Write' permission on "
+                    "Spaces / repositories (or create the Space manually and re-run)."
+                )
+                raise
             print(f"Deployed HF Space: https://huggingface.co/spaces/{space_repo_id}")
     finally:
         if temp_ctx is not None:
