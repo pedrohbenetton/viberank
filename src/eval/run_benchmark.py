@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import shutil
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -232,7 +235,10 @@ def _build_baseline(
             )
             return None
         extractor = (
-            SigLIP2Extractor(model_id=_resolve_stage1_checkpoint_or_base(cfg, target_run))
+            SigLIP2Extractor(
+                model_id=_resolve_stage1_checkpoint_or_base(cfg, target_run),
+                batch_size=64,
+            )
             if has_vlm_dependencies("siglip2")
             else None
         )
@@ -253,9 +259,9 @@ def _build_baseline(
         extractor = None
         if has_vlm_dependencies(backend):
             extractor = (
-                SigLIP2Extractor(model_id=cfg.stage1.base_model_id)
+                SigLIP2Extractor(model_id=cfg.stage1.base_model_id, batch_size=64)
                 if backend == "siglip2"
-                else MarqoFashionSigLIPExtractor()
+                else MarqoFashionSigLIPExtractor(batch_size=64)
             )
 
         has_precomputed = run_emb_dir.exists() or (
@@ -287,7 +293,7 @@ def _build_baseline(
     if custom_dir.exists():
         model_ref = _resolve_stage1_checkpoint_or_base(cfg, name)
         extractor = (
-            SigLIP2Extractor(model_id=model_ref)
+            SigLIP2Extractor(model_id=model_ref, batch_size=64)
             if has_vlm_dependencies("siglip2")
             else None
         )
@@ -353,6 +359,24 @@ def format_markdown_table(reports: Sequence[EvalReport]) -> str:
     return "\n".join(lines)
 
 
+def _maybe_backup_file(src_path: Path, backup_dir: Path | None) -> None:
+    if backup_dir is None or not src_path.exists():
+        return
+    dest_dir = Path(backup_dir)
+    if dest_dir.resolve() == src_path.parent.resolve():
+        return
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_path, dest_dir / src_path.name)
+
+
+def _free_eval_memory() -> None:
+    gc.collect()
+    if "torch" in sys.modules:
+        torch_mod = sys.modules["torch"]
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+
+
 def run_benchmark(
     config: ProjectConfig,
     split: Literal["val", "test"] = "test",
@@ -363,6 +387,7 @@ def run_benchmark(
     include_ablations: bool = False,
     resume: bool = False,
     top_k: int | None = None,
+    backup_dir: Path | None = None,
 ) -> list[EvalReport]:
     """Run selected baselines on ``config.paths`` and emit JSON + Markdown outputs."""
     paths = config.paths
@@ -442,6 +467,7 @@ def run_benchmark(
         )
         reports.append(report)
         metrics_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        _maybe_backup_file(metrics_path, backup_dir)
         dt = time.perf_counter() - t0
         ov = report.slices["overall"]
         print(
@@ -449,10 +475,13 @@ def run_benchmark(
             f"Overall NDCG@10={ov.ndcg_at_10:.4f} | Recall@10={ov.recall_at_10:.4f}",
             flush=True,
         )
+        del model
+        _free_eval_memory()
 
     md_table = format_markdown_table(reports)
     md_path = out_dir / f"benchmark_{split}.md"
     md_path.write_text(md_table + "\n", encoding="utf-8")
+    _maybe_backup_file(md_path, backup_dir)
     return reports
 
 
@@ -492,6 +521,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Reuse existing metrics_<run>.json in output-dir when split matches.",
     )
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to back up each metrics JSON immediately.",
+    )
     args = parser.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -506,6 +541,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         include_ablations=args.include_ablations,
         resume=args.resume,
         top_k=args.top_k,
+        backup_dir=args.backup_dir,
     )
     print(format_markdown_table(reports))
 

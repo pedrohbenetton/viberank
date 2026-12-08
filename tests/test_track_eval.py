@@ -8,9 +8,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from rank_bm25 import BM25Okapi
 
 from src.baselines.als import ALSBaseline
-from src.baselines.bm25 import BM25Baseline
+from src.baselines.bm25 import BM25Baseline, tokenize_text
 from src.baselines.ease import CombinedCollabScoreProvider, EASEBaseline
 from src.baselines.popularity import PopularityBaseline
 from src.baselines.zeroshot_vlm import ZeroShotVLMBaseline, has_vlm_dependencies
@@ -415,3 +416,89 @@ def test_run_benchmark_end_to_end_into_tmp_path(tmp_path: Path) -> None:
     )
     assert len(resumed) == 1
     assert resumed[0].run_name == "popularity"
+
+
+def test_bm25_matches_rank_bm25_exact() -> None:
+    cfg = load_config("configs/tiny.yaml")
+    catalog_df = pd.read_parquet(cfg.paths.catalog_path)
+    interactions_df = pd.read_parquet(cfg.paths.interactions_path)
+
+    bm25 = BM25Baseline(k1=1.5, b=0.75).fit(catalog_df, interactions_df)
+    docs = [
+        tokenize_text(f"{r.title} {r.brand} {r.category_l2} {r.category_l3}") or ["__empty__"]
+        for r in catalog_df.itertuples(index=False)
+    ]
+    ref_bm25 = BM25Okapi(docs, k1=1.5, b=0.75)
+
+    query = str(catalog_df.iloc[17]["title"])
+    q_tokens = tokenize_text(query)
+    fast_text = bm25.score_all(query_text=query)
+    ref_text = np.asarray(ref_bm25.get_scores(q_tokens), dtype=np.float32)
+    assert np.allclose(fast_text, ref_text, rtol=1e-4, atol=1e-4)
+
+    hist_idxs = (5, 17, 42)
+    hist_tokens = list(q_tokens)
+    for idx in hist_idxs:
+        hist_tokens.extend(docs[idx])
+    fast_combo = bm25.score_all(history_item_idxs=hist_idxs, query_text=query)
+    ref_combo = np.asarray(ref_bm25.get_scores(hist_tokens), dtype=np.float32)
+    assert np.allclose(fast_combo, ref_combo, rtol=1e-4, atol=1e-4)
+
+
+def test_ease_matches_closed_form_inv_and_is_c_contiguous() -> None:
+    cfg = load_config("configs/tiny.yaml")
+    catalog_df = pd.read_parquet(cfg.paths.catalog_path)
+    interactions_df = pd.read_parquet(cfg.paths.interactions_path)
+
+    ease_f64 = EASEBaseline(reg_lambda=250.0, float32_threshold=5000).fit(
+        catalog_df, interactions_df
+    )
+    ease_f32 = EASEBaseline(reg_lambda=250.0, float32_threshold=0).fit(
+        catalog_df, interactions_df
+    )
+    assert ease_f64._B is not None and ease_f64._B.flags["C_CONTIGUOUS"]
+    assert ease_f32._B is not None and ease_f32._B.flags["C_CONTIGUOUS"]
+
+    # Direct reference closed-form inverse on full catalog items
+    s1 = interactions_df.loc[interactions_df["split"] == "train_s1"]
+    users = np.sort(s1["user_idx"].unique().astype(np.int64))
+    u_map = {int(u): pos for pos, u in enumerate(users)}
+    num_items = len(catalog_df)
+    mat_x = np.zeros((len(users), num_items), dtype=np.float64)
+    for row in s1.itertuples(index=False):
+        mat_x[u_map[int(row.user_idx)], int(row.item_idx)] = 1.0
+    gram = mat_x.T @ mat_x
+    gram[np.diag_indices(num_items)] += 250.0
+    prec = np.linalg.inv(gram)
+    ref_b = (-prec / np.diag(prec)[None, :]).astype(np.float32)
+    np.fill_diagonal(ref_b, 0.0)
+
+    warm_items = catalog_df.loc[~catalog_df["is_cold_test"], "item_idx"].to_numpy(dtype=np.int64)
+    all_items = np.arange(num_items, dtype=np.int64)
+    hist = (int(warm_items[0]), int(warm_items[1]))
+
+    scores_f64 = ease_f64.score_ease(hist, all_items)
+    scores_f32 = ease_f32.score_ease(hist, all_items)
+    ref_scores = ref_b[list(hist)].sum(axis=0, dtype=np.float32)
+    warm_mask = ~catalog_df["is_cold_test"].to_numpy(dtype=bool)
+
+    assert np.allclose(scores_f64[warm_mask], ref_scores[warm_mask], rtol=1e-4, atol=1e-5)
+    assert np.allclose(scores_f32[warm_mask], ref_scores[warm_mask], rtol=1e-4, atol=1e-5)
+    assert np.isnan(scores_f64[~warm_mask]).all()
+    assert np.isnan(scores_f32[~warm_mask]).all()
+
+
+def test_run_benchmark_incremental_backup_dir(tmp_path: Path) -> None:
+    cfg = load_config("configs/tiny.yaml")
+    out_dir = tmp_path / "eval_out"
+    backup_dir = tmp_path / "drive_backup_eval"
+    reports = run_benchmark(
+        config=cfg,
+        split="test",
+        baselines=["popularity"],
+        output_dir=out_dir,
+        backup_dir=backup_dir,
+    )
+    assert len(reports) == 1
+    assert (backup_dir / "metrics_popularity.json").exists()
+    assert (backup_dir / "benchmark_test.md").exists()
