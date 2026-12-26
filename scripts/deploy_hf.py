@@ -89,7 +89,9 @@ SPACE_REQUIRED_FILES: tuple[str, ...] = (
     "src/reranker/__init__.py",
     "src/reranker/features.py",
     "src/serving/__init__.py",
+    "src/serving/outfit.py",
     "src/serving/pipeline.py",
+    "src/serving/query_grounding.py",
 )
 
 
@@ -151,12 +153,13 @@ def deploy(
     model_repo_id: str = MODEL_REPO_ID,
     space_repo_id: str = SPACE_REPO_ID,
     sdk: Literal["static", "gradio"] = "static",
-    source: Literal["hf", "tiny"] = "hf",
+    source: Literal["hf", "local", "tiny"] = "hf",
     dry_run: bool = False,
     skip_model_card: bool = False,
     skip_space: bool = False,
     staging_dir: Path | None = None,
     token: str | None = None,
+    artifacts_dir: Path | None = None,
 ) -> None:
     """Publish ``MODEL_CARD.md`` and/or the staged Space (Static by default) to Hugging Face Hub."""
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
@@ -174,6 +177,7 @@ def deploy(
                     output_dir=active_staging,
                     source=source,
                     model_repo_id=model_repo_id,
+                    artifacts_dir=artifacts_dir,
                 )
                 print(
                     f"Staged FREE Static Space ({summary['num_items']} items, "
@@ -243,7 +247,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         description="Deploy VibeRank Model Card and HF Space (free Static by default)."
     )
     parser.add_argument("--sdk", choices=("static", "gradio"), default="static")
-    parser.add_argument("--source", choices=("hf", "tiny"), default="hf")
+    parser.add_argument("--source", choices=("hf", "local", "tiny"), default="hf")
+    parser.add_argument(
+        "--artifacts-dir", type=Path, default=None, help="Optional local snapshot dir."
+    )
     parser.add_argument("--dry-run", action="store_true", help="Stage bundle without uploading.")
     parser.add_argument("--skip-model-card", action="store_true", help="Skip MODEL_CARD.md upload.")
     parser.add_argument("--skip-space", action="store_true", help="Skip Space upload.")
@@ -265,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         skip_space=args.skip_space,
         staging_dir=args.staging_dir,
         token=args.token,
+        artifacts_dir=args.artifacts_dir,
     )
 
 

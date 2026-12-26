@@ -10,11 +10,7 @@ from __future__ import annotations
 import io
 import json
 import logging
-import math
-import re
 import time
-import unicodedata
-from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -44,176 +40,55 @@ from src.contracts import (
     validate_catalog_df,
     validate_embeddings_alignment,
 )
-from src.data.ptbr_generator import (
-    CATEGORY_L2_FALLBACK_PT,
-    CATEGORY_L3_MAP,
-    COLOR_MAP,
-    GARMENT_KEYWORD_MAP,
-    MATERIAL_MAP,
-    VIBE_MAP,
-)
 from src.reranker.features import SharedFeatureExtractor
+from src.serving.query_grounding import (
+    CatalogQueryIndex,
+    QueryMatchDetails,
+    build_precision_bilingual_lexicon,
+    score_stage2_with_query,
+    strip_accents,
+    tokenize,
+)
 
 logger = logging.getLogger(__name__)
 
 QueryEncoder = Callable[[str], np.ndarray]
 ImageEncoder = Callable[[Image.Image | np.ndarray | bytes], np.ndarray]
 
-
-def _strip_accents(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-
-
-def _tokenize(text: str) -> list[str]:
-    cleaned = _strip_accents(text.lower())
-    return re.findall(r"[a-z0-9]+", cleaned)
-
-
-def _build_ptbr_to_en_lexicon() -> dict[str, list[str]]:
-    """Build a normalized PT-BR -> EN token expansion dictionary from Phase 0 maps."""
-    lexicon: dict[str, list[str]] = {}
-
-    def _add(pt_phrase: str, en_phrase: str) -> None:
-        pt_tokens = _tokenize(pt_phrase)
-        en_tokens = _tokenize(en_phrase)
-        if not pt_tokens or not en_tokens:
-            return
-        full_pt = " ".join(pt_tokens)
-        lexicon.setdefault(full_pt, []).extend(en_tokens)
-        for tok in pt_tokens:
-            if len(tok) >= 3:
-                lexicon.setdefault(tok, []).extend(en_tokens)
-
-    for en_cat3, (pt_cat3, en_phrase) in CATEGORY_L3_MAP.items():
-        _add(pt_cat3, f"{en_cat3} {en_phrase}")
-    for en_cat2, pt_cat2 in CATEGORY_L2_FALLBACK_PT.items():
-        _add(pt_cat2, en_cat2)
-    for mapping in (COLOR_MAP, MATERIAL_MAP, VIBE_MAP):
-        for _, (pt_val, en_val) in mapping.items():
-            _add(pt_val, en_val)
-    for en_kw, pt_kw in GARMENT_KEYWORD_MAP:
-        _add(pt_kw, en_kw)
-
-    # Extra common PT-BR fashion synonyms
-    extras = {
-        "tenis": ["sneaker", "sneakers", "shoes", "running", "footwear"],
-        "bota": ["boot", "boots", "bootie", "chelsea", "shoes", "footwear"],
-        "botas": ["boot", "boots", "bootie", "chelsea", "shoes", "footwear"],
-        "jaqueta": ["jacket", "jackets", "coat", "coats", "outerwear"],
-        "casaco": ["coat", "coats", "jacket", "jackets", "outerwear"],
-        "moletom": ["hoodie", "hoodies", "sweatshirt", "tops"],
-        "camisa": ["shirt", "shirts", "tops"],
-        "camiseta": ["shirt", "tee", "tshirt", "tops"],
-        "vestido": ["dress", "dresses", "midi", "maxi"],
-        "bolsa": ["bag", "bags", "handbag", "handbags", "crossbody", "purse", "tote"],
-        "boho": ["boho", "bohemian", "floral", "maxi", "midi"],
-        "cinto": ["belt", "belts", "accessories"],
-        "preto": ["black"],
-        "preta": ["black"],
-        "branco": ["white"],
-        "branca": ["white"],
-        "azul": ["navy", "indigo", "blue"],
-        "marinho": ["navy"],
-        "verde": ["olive", "emerald", "green"],
-        "bege": ["beige", "cream"],
-        "caramelo": ["camel"],
-        "vinho": ["burgundy"],
-        "cinza": ["charcoal", "gray"],
-        "couro": ["leather"],
-        "camurca": ["suede"],
-        "linho": ["linen"],
-        "algodao": ["cotton"],
-        "la": ["wool"],
-        "trico": ["knit"],
-        "jeans": ["denim", "jeans"],
-        "esportivo": ["running", "athleisure", "activewear", "training"],
-        "esportiva": ["running", "athleisure", "activewear", "training"],
-        "alfaiataria": ["tailored", "oxford", "blazer"],
-        "urbano": ["streetwear"],
-        "retro": ["vintage"],
-    }
-    for k, vals in extras.items():
-        lexicon.setdefault(k, []).extend(vals)
-    return {k: sorted(set(v)) for k, v in lexicon.items()}
+_strip_accents = strip_accents
+_tokenize = tokenize
+_build_ptbr_to_en_lexicon = build_precision_bilingual_lexicon
 
 
 class LexicalCatalogQueryEncoder:
-    """Deterministic CPU-friendly PT-BR/EN query encoder using catalog fused embeddings.
+    """Deterministic CPU-friendly PT-BR/EN query encoder using catalog text embeddings.
 
-    Expands Portuguese and English fashion terms per token group, weights matches by
-    inverse document frequency (IDF) across the catalog, and computes a weighted
-    L2-normalized centroid over top matching catalog items' embeddings.
+    Delegates bilingual intent parsing and field-weighted BM25 scoring to
+    ``CatalogQueryIndex`` and computes a softmax-tempered L2-normalized centroid
+    over category-consistent catalog items in ``item_txt_emb`` space.
     """
 
-    def __init__(self, catalog_df: pd.DataFrame, item_txt_emb: np.ndarray) -> None:
+    def __init__(
+        self,
+        catalog_df: pd.DataFrame,
+        item_txt_emb: np.ndarray,
+        query_index: CatalogQueryIndex | None = None,
+    ) -> None:
         self.item_txt_emb = item_txt_emb
-        self._lexicon = _build_ptbr_to_en_lexicon()
-        self._item_token_sets: list[set[str]] = []
-        self._item_cat_sets: list[set[str]] = []
-        df_counts: Counter[str] = Counter()
-
-        for row in catalog_df.itertuples(index=False):
-            title_toks = set(_tokenize(str(row.title)))
-            brand_toks = set(_tokenize(str(row.brand)))
-            cat_toks = set(_tokenize(f"{row.category_l2} {row.category_l3}"))
-            all_toks = title_toks | brand_toks | cat_toks
-            self._item_token_sets.append(all_toks)
-            self._item_cat_sets.append(cat_toks)
-            df_counts.update(all_toks)
-
-        n_docs = max(1, len(self._item_token_sets))
-        self._idf: dict[str, float] = {
-            tok: math.log((n_docs + 1.0) / (cnt + 1.0)) + 1.0
-            for tok, cnt in df_counts.items()
-        }
+        self.query_index = query_index or CatalogQueryIndex(catalog_df)
         self._fallback_vec = l2_normalize(item_txt_emb.mean(axis=0))
 
     def encode_with_match(self, query_text: str) -> tuple[np.ndarray, bool]:
         """Encode a PT-BR or EN query string and report whether catalog tokens matched."""
-        raw_tokens = _tokenize(query_text)
-        if not raw_tokens:
+        vec, has_match = self.query_index.encode_text_centroid(
+            query_text=query_text,
+            item_txt_emb=self.item_txt_emb,
+            top_k=20,
+            temperature=0.70,
+        )
+        if not has_match:
             return self._fallback_vec.copy(), False
-
-        groups: list[set[str]] = []
-        normalized_phrase = " ".join(raw_tokens)
-        for pt_phrase, en_list in self._lexicon.items():
-            if " " in pt_phrase and pt_phrase in normalized_phrase:
-                groups.append(set(en_list))
-        for tok in raw_tokens:
-            grp = {tok}
-            if tok in self._lexicon:
-                grp.update(self._lexicon[tok])
-            groups.append(grp)
-
-        n_groups = max(1, len(groups))
-        idf_map = self._idf
-        scores = np.zeros(len(self._item_token_sets), dtype=np.float32)
-
-        for idx, (toks, cat_toks) in enumerate(zip(self._item_token_sets, self._item_cat_sets)):
-            group_sum = 0.0
-            matched_groups = 0
-            for grp in groups:
-                hit_toks = grp & toks
-                if not hit_toks:
-                    continue
-                matched_groups += 1
-                best_tok = max(idf_map.get(t, 1.0) for t in hit_toks)
-                hit_cat = grp & cat_toks
-                best_cat = max((idf_map.get(t, 1.0) for t in hit_cat), default=0.0)
-                group_sum += best_tok + 1.5 * best_cat
-            if matched_groups > 0:
-                scores[idx] = float(group_sum * (matched_groups / n_groups))
-
-        positive_idxs = np.where(scores > 0)[0]
-        if len(positive_idxs) == 0:
-            return self._fallback_vec.copy(), False
-
-        top_k = min(15, len(positive_idxs))
-        top_order = positive_idxs[np.argsort(-scores[positive_idxs])[:top_k]]
-        weights = np.power(scores[top_order], 3).astype(np.float32)
-        centroid = (self.item_txt_emb[top_order] * weights[:, None]).sum(axis=0)
-        return l2_normalize(centroid), True
+        return vec, True
 
     def encode(self, query_text: str) -> np.ndarray:
         """Encode a PT-BR or EN query string into an L2-normalized embedding."""
@@ -303,9 +178,23 @@ class LazySigLIP2Encoder:
             if self._requested_device is not None
             else ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        self._processor = AutoProcessor.from_pretrained(self.model_id_or_path)
-        self._model = AutoModel.from_pretrained(self.model_id_or_path).to(self._device)
-        self._model.eval()
+        candidates = [self.model_id_or_path]
+        if self.model_id_or_path != "google/siglip2-base-patch16-224":
+            candidates.append("google/siglip2-base-patch16-224")
+
+        last_exc: Exception | None = None
+        for model_ref in candidates:
+            for local_only in (False, True):
+                try:
+                    kwargs = {"local_files_only": True} if local_only else {}
+                    self._processor = AutoProcessor.from_pretrained(model_ref, **kwargs)
+                    self._model = AutoModel.from_pretrained(model_ref, **kwargs).to(self._device)
+                    self._model.eval()
+                    return
+                except Exception as exc:
+                    last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     @staticmethod
     def _extract_tensor(feats: Any) -> Any:
@@ -347,13 +236,45 @@ class LazySigLIP2Encoder:
         return l2_normalize(vec)
 
 
+def _hf_hub_download_with_cache_fallback(
+    hf_hub_download_fn: Any,
+    repo_id: str,
+    rel_path: str,
+    repo_type: str,
+    cache_dir: str | Path | None,
+) -> str:
+    cache_str = str(cache_dir) if cache_dir is not None else None
+    try:
+        return str(
+            hf_hub_download_fn(
+                repo_id=repo_id,
+                filename=rel_path,
+                repo_type=repo_type,
+                cache_dir=cache_str,
+            )
+        )
+    except Exception as remote_exc:
+        try:
+            return str(
+                hf_hub_download_fn(
+                    repo_id=repo_id,
+                    filename=rel_path,
+                    repo_type=repo_type,
+                    cache_dir=cache_str,
+                    local_files_only=True,
+                )
+            )
+        except Exception:
+            raise remote_exc
+
+
 def _download_hf_artifacts(
     repo_id: str,
     run_name: str,
     cache_dir: str | Path | None = None,
     repo_type: str = "model",
 ) -> ArtifactPaths:
-    """Download canonical serving artifacts from Hugging Face Hub into a local directory."""
+    """Download canonical serving artifacts from Hugging Face Hub with local-cache fallback."""
     from huggingface_hub import hf_hub_download
 
     required_files = [
@@ -372,28 +293,27 @@ def _download_hf_artifacts(
     snapshot_root: Path | None = None
     for rel_path in required_files:
         local_file = Path(
-            hf_hub_download(
+            _hf_hub_download_with_cache_fallback(
+                hf_hub_download,
                 repo_id=repo_id,
-                filename=rel_path,
+                rel_path=rel_path,
                 repo_type=repo_type,
-                cache_dir=str(cache_dir) if cache_dir is not None else None,
+                cache_dir=cache_dir,
             )
         )
-        # Reconstruct root if files live in a structured snapshot directory,
-        # otherwise copy/link into a unified staging root.
         candidate_root = local_file.parents[len(Path(rel_path).parts) - 1]
         if snapshot_root is None:
             snapshot_root = candidate_root
 
     assert snapshot_root is not None
-    # hf_hub_download preserves subdirectories inside snapshot folders.
     for rel_path in optional_files:
         try:
-            hf_hub_download(
+            _hf_hub_download_with_cache_fallback(
+                hf_hub_download,
                 repo_id=repo_id,
-                filename=rel_path,
+                rel_path=rel_path,
                 repo_type=repo_type,
-                cache_dir=str(cache_dir) if cache_dir is not None else None,
+                cache_dir=cache_dir,
             )
         except Exception:
             logger.info("Optional HF Hub artifact not found: %s/%s", repo_id, rel_path)
@@ -503,7 +423,12 @@ class TwoStageEngine:
         )
 
         # 8. Pluggable encoders (SigLIP 2 when real embeddings + torch/transformers, else fallback)
-        self._lexical_encoder = LexicalCatalogQueryEncoder(self.catalog_df, self.item_fused_emb)
+        self._query_index = CatalogQueryIndex(self.catalog_df)
+        self._lexical_encoder = LexicalCatalogQueryEncoder(
+            self.catalog_df,
+            self.item_txt_emb,
+            query_index=self._query_index,
+        )
         self._visual_fallback = VisualColorFallbackEncoder(self.catalog_df, self.item_img_emb)
         self._siglip2: LazySigLIP2Encoder | None = None
 
@@ -531,26 +456,48 @@ class TwoStageEngine:
             lex_ref = self._lexical_encoder
 
             def _hybrid_text_encode(query_text: str) -> np.ndarray:
-                sig_vec = siglip2_ref.encode_text(query_text)
                 lex_vec, has_match = lex_ref.encode_with_match(query_text)
+                try:
+                    sig_vec = siglip2_ref.encode_text(query_text)
+                except Exception:
+                    logger.warning("SigLIP2 text encode failed; falling back to lexical centroid.")
+                    return lex_vec
                 if has_match:
-                    return l2_normalize(0.45 * sig_vec + 0.55 * lex_vec)
+                    return l2_normalize(0.30 * sig_vec + 0.70 * lex_vec)
                 return sig_vec
 
             self.query_encoder = _hybrid_text_encode
         elif self._siglip2 is not None:
-            self.query_encoder = self._siglip2.encode_text
+            siglip2_ref = self._siglip2
+            lex_ref = self._lexical_encoder
+
+            def _siglip_text_with_fallback(query_text: str) -> np.ndarray:
+                try:
+                    return siglip2_ref.encode_text(query_text)
+                except Exception:
+                    logger.warning("SigLIP2 text encode failed; falling back to lexical centroid.")
+                    return lex_ref.encode(query_text)
+
+            self.query_encoder = _siglip_text_with_fallback
         else:
             self.query_encoder = self._lexical_encoder.encode
-        self.image_encoder: ImageEncoder = (
-            image_encoder
-            if image_encoder is not None
-            else (
-                self._siglip2.encode_image
-                if self._siglip2 is not None
-                else self._visual_fallback.encode
-            )
-        )
+
+        if image_encoder is not None:
+            self.image_encoder: ImageEncoder = image_encoder
+        elif self._siglip2 is not None:
+            siglip2_img_ref = self._siglip2
+            vis_fallback_ref = self._visual_fallback
+
+            def _siglip_image_with_fallback(image: Image.Image | np.ndarray | bytes) -> np.ndarray:
+                try:
+                    return siglip2_img_ref.encode_image(image)
+                except Exception:
+                    logger.warning("SigLIP2 image encode failed; falling back to color encoder.")
+                    return vis_fallback_ref.encode(image)
+
+            self.image_encoder = _siglip_image_with_fallback
+        else:
+            self.image_encoder = self._visual_fallback.encode
 
         # Pre-cache fast catalog metadata lookup arrays for sub-millisecond response assembly
         self._parent_asins = self.catalog_df["parent_asin"].astype(str).tolist()
@@ -765,9 +712,12 @@ class TwoStageEngine:
         )
         k_stage1 = min(self.num_items, stage1_top_k or self.faiss_top_k)
 
-        # ---- Stage 1: Query/Image Encoding + User Vector + FAISS ----
+        # ---- Stage 1: Query/Image Encoding + User Vector + Hybrid FAISS Retrieval ----
         t_s1_start = time.perf_counter()
+        clean_query = query_text.strip() if query_text is not None else ""
+        has_text_query = bool(clean_query)
         query_emb = self._encode_query_signal(query_text, reference_image)
+        match_details: QueryMatchDetails | None = None
 
         if len(clean_history) == 0 and query_emb is None:
             # Cold-start browse fallback: surface most popular catalog items
@@ -784,7 +734,41 @@ class TwoStageEngine:
                 query_beta=self.query_beta,
             )
             exclude_set = set(clean_history) if exclude_history else None
-            cand_idxs, cand_scores = self._faiss_search(u_vec, k=k_stage1, exclude_idxs=exclude_set)
+            if has_text_query:
+                match_details = self._query_index.score_details(clean_query)
+                if match_details.has_lexical_match:
+                    pool_k = min(self.num_items, max(k_stage1, 200))
+                    faiss_idxs, _ = self._faiss_search(u_vec, k=pool_k, exclude_idxs=exclude_set)
+                    lex_idxs, _, _ = self._query_index.search(
+                        clean_query, top_k=pool_k, exclude_items=exclude_set
+                    )
+                    merged_idxs = np.unique(np.concatenate([faiss_idxs, lex_idxs])).astype(np.int64)
+                    if len(merged_idxs) > 0:
+                        dense_s = (self.item_fused_emb[merged_idxs] @ u_vec).astype(np.float32)
+                        max_lex = float(np.max(match_details.lexical_scores))
+                        lex_norm = (
+                            match_details.lexical_scores[merged_idxs] / max(max_lex, 1e-6)
+                        ).astype(np.float32)
+                        align_norm = (
+                            np.clip(match_details.alignment_scores[merged_idxs], -3.2, 2.5) / 2.5
+                        ).astype(np.float32)
+                        hybrid_scores = (
+                            0.45 * dense_s + 0.35 * lex_norm + 0.30 * align_norm
+                        ).astype(np.float32)
+                        order_s1 = np.argsort(-hybrid_scores, kind="stable")[:k_stage1]
+                        cand_idxs = merged_idxs[order_s1]
+                        cand_scores = hybrid_scores[order_s1]
+                    else:
+                        cand_idxs = np.empty(0, dtype=np.int64)
+                        cand_scores = np.empty(0, dtype=np.float32)
+                else:
+                    cand_idxs, cand_scores = self._faiss_search(
+                        u_vec, k=k_stage1, exclude_idxs=exclude_set
+                    )
+            else:
+                cand_idxs, cand_scores = self._faiss_search(
+                    u_vec, k=k_stage1, exclude_idxs=exclude_set
+                )
         stage1_latency_ms = (time.perf_counter() - t_s1_start) * 1000.0
 
         # ---- Stage 2 Feature Extraction ----
@@ -802,16 +786,32 @@ class TwoStageEngine:
         )
         feature_latency_ms = (time.perf_counter() - t_feat_start) * 1000.0
 
-        # ---- Stage 2 LightGBM Reranking & TreeSHAP ----
+        # ---- Stage 2 LightGBM Reranking & TreeSHAP (respecting guards) ----
         t_s2_start = time.perf_counter()
-        stage2_scores, per_item_contribs = self._compute_stage2_and_shap(
-            features_df=features_df,
-            stage1_scores=cand_scores,
-            top_contrib_k=3,
-        )
-        stage2_latency_ms = (
-            (time.perf_counter() - t_s2_start) * 1000.0 if self.booster is not None else 0.0
-        )
+        if self.booster is None:
+            stage2_scores = cand_scores.astype(np.float32)
+            per_item_contribs = [[] for _ in range(len(cand_idxs))]
+            stage2_latency_ms = 0.0
+        elif has_text_query:
+            stage2_scores, per_item_contribs = score_stage2_with_query(
+                features_df=features_df,
+                stage1_scores=cand_scores,
+                cand_idxs=cand_idxs,
+                query_text=clean_query,
+                query_index=self._query_index,
+                history_len=len(clean_history),
+                booster=self.booster,
+                top_contrib_k=3,
+                match_details=match_details,
+            )
+            stage2_latency_ms = (time.perf_counter() - t_s2_start) * 1000.0
+        else:
+            stage2_scores, per_item_contribs = self._compute_stage2_and_shap(
+                features_df=features_df,
+                stage1_scores=cand_scores,
+                top_contrib_k=3,
+            )
+            stage2_latency_ms = (time.perf_counter() - t_s2_start) * 1000.0
 
         # ---- Assemble ranked XRayCandidate list ----
         order = np.argsort(-stage2_scores, kind="stable")

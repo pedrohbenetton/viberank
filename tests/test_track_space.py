@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -351,7 +353,9 @@ def test_umap_sampling_and_deploy_space_bundle(tmp_path: Path) -> None:
         "src/contracts.py",
         "src/data/ptbr_generator.py",
         "src/reranker/features.py",
+        "src/serving/outfit.py",
         "src/serving/pipeline.py",
+        "src/serving/query_grounding.py",
     ):
         assert expected in manifest
         assert (bundle_dir / expected).is_file()
@@ -385,4 +389,344 @@ def test_build_static_space_tiny_offline(tmp_path: Path) -> None:
     assert "" in payload["presets"]
     assert EXAMPLE_QUERIES[0] in payload["presets"]
     assert len(payload["lexicon"]) > 0
+    assert "intent_rules" in payload
+    assert "outfit_rules" in payload
+    assert summary["total_kb"] < 10240.0
     assert len(list((out_dir / "thumbs").glob("*.jpg"))) == 60
+
+    sample_item = payload["items"][0]
+    for req_key in (
+        "item_idx",
+        "title",
+        "brand",
+        "cat_l2",
+        "cat_l3",
+        "price",
+        "slot",
+        "aud",
+        "colors",
+        "vibes",
+        "title_toks",
+        "cat_toks",
+        "brand_toks",
+        "txt_emb",
+        "emb",
+    ):
+        assert req_key in sample_item
+    assert "toks" not in sample_item
+    assert "ctoks" not in sample_item
+    assert len(sample_item["txt_emb"]) == len(sample_item["emb"])
+    assert len(sample_item["emb"]) <= 48
+
+    html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    js_text = (out_dir / "app.js").read_text(encoding="utf-8")
+    assert "Montar Look (Outfit Builder)" in html_text
+    assert '<div class="product-card" role="button"' in js_text
+    assert '<button class="product-card"' not in js_text
+
+
+def _run_node_harness(static_dir: Path, script_body: str) -> dict:
+    import pytest
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    harness_path = static_dir / "_node_verify.cjs"
+    harness_path.write_text(script_body, encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            [node_bin, str(harness_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+    finally:
+        if harness_path.exists():
+            harness_path.unlink()
+
+
+def test_static_space_node_client_and_look_builder(tmp_path: Path) -> None:
+    from scripts.build_static_space import build_static_space
+
+    out_dir = tmp_path / "static_space"
+    build_static_space(
+        repo_root=Path(".").resolve(),
+        output_dir=out_dir,
+        source="tiny",
+        max_items=60,
+        max_umap_bg=100,
+    )
+    res = _run_node_harness(
+        out_dir,
+        """
+const fs = require("fs");
+const path = require("path");
+const app = require("./app.js");
+const demo = JSON.parse(fs.readFileSync(path.join(__dirname, "data", "demo_data.json"), "utf-8"));
+app.setDemoData(demo);
+
+const rShoes = app.runLiveClientTwoStage("white shoes", []);
+const rGibberish = app.runLiveClientTwoStage("zzqqxx9988gibberish", []);
+const seed = demo.items.find((it) => it.slot === "footwear") || demo.items[0];
+const lookSeed = app.buildLookClientSide({ seedItemIdxs: [seed.item_idx] });
+const lookQuery = app.buildLookClientSide({ queryText: "boho summer dress" });
+
+console.log(JSON.stringify({
+  shoes_count: rShoes.recommendations.length,
+  shoes_top_cats: rShoes.recommendations.slice(0, 5).map((c) => c.category_l2),
+  gibberish_zero: Boolean(rGibberish.zero_match),
+  gibberish_count: rGibberish.recommendations.length,
+  look_seed_slots: lookSeed.complete_look.map((p) => p.slot),
+  look_query_slots: lookQuery.complete_look.map((p) => p.slot),
+}));
+""",
+    )
+    assert res["shoes_count"] > 0
+    assert all(cat == "Footwear" for cat in res["shoes_top_cats"])
+    assert res["gibberish_zero"] is True
+    assert res["gibberish_count"] == 0
+    for slots in (res["look_seed_slots"], res["look_query_slots"]):
+        assert "excluded" not in slots
+        assert not ("one_piece" in slots and ("top" in slots or "bottom" in slots))
+        assert len(slots) == len(set(slots))
+
+
+def test_build_static_space_local_24k_bundle_and_node_parity(tmp_path: Path) -> None:
+    import pytest
+    from huggingface_hub import snapshot_download
+
+    from scripts.build_static_space import MODEL_REPO_ID, build_static_space
+
+    try:
+        snapshot_download(MODEL_REPO_ID, repo_type="model", local_files_only=True)
+    except Exception:
+        pytest.skip("Full 24k model snapshot not cached locally")
+
+    out_dir = tmp_path / "static_24k"
+    summary = build_static_space(
+        repo_root=Path(".").resolve(),
+        output_dir=out_dir,
+        source="local",
+        max_items=720,
+        max_umap_bg=1500,
+    )
+    assert summary["num_items"] == 720
+    assert summary["total_kb"] < 10240.0
+    assert summary["demo_json_kb"] < 2560.0
+
+    res = _run_node_harness(
+        out_dir,
+        """
+const fs = require("fs");
+const path = require("path");
+const app = require("./app.js");
+const demo = JSON.parse(fs.readFileSync(path.join(__dirname, "data", "demo_data.json"), "utf-8"));
+app.setDemoData(demo);
+
+const qWhiteShoes = app.runLiveClientTwoStage("white shoes", []);
+const qTenis = app.runLiveClientTwoStage("tênis minimalista branco casual", []);
+const qBag = app.runLiveClientTwoStage("minimalist black leather crossbody bag", []);
+const qBabyBlueDress = app.runLiveClientTwoStage("baby blue dress", []);
+const qTenisInfantil = app.runLiveClientTwoStage("tênis infantil", []);
+const qGibberish = app.runLiveClientTwoStage("zzqqxx9988gibberish", []);
+
+const itemById = new Map(demo.items.map((it) => [it.item_idx, it]));
+const sneakerSeed = demo.items.find((it) => it.slot === "footwear" && it.aud !== "kids");
+const bagSeed = demo.items.find((it) => it.slot === "bag" && it.aud === "women");
+const lookSneaker = app.buildLookClientSide({ seedItemIdxs: [sneakerSeed.item_idx] });
+const lookBag = app.buildLookClientSide({ seedItemIdxs: [bagSeed.item_idx] });
+const lookBoho = app.buildLookClientSide({ queryText: "boho summer dress" });
+const lookTenisCasual = app.buildLookClientSide({ queryText: "tênis minimalista branco casual" });
+const has9083 = itemById.has(9083);
+const look9083 = has9083 ? app.buildLookClientSide({ seedItemIdxs: [9083] }) : null;
+
+const onePieceL3s = new Set([
+  "jumpsuits",
+  "suits",
+  "overalls",
+  "pant sets",
+  "tracksuits",
+  "suit sets",
+  "rompers",
+  "active sweatsuits",
+  "short sets",
+  "skirt sets",
+  "two-piece suits",
+  "one-piece suits",
+  "clothing sets",
+  "sets",
+]);
+const badPantTrouserGaiter = demo.items.filter(
+  (it) =>
+    it.cat_l2 === "Clothing" &&
+    !onePieceL3s.has((it.cat_l3 || "").toLowerCase()) &&
+    /\\b(?:pant|pants|trousers?|gaiters?)\\b/i.test(it.title) &&
+    (it.slot === "one_piece" || it.slot === "footwear")
+);
+const badPurseLight = demo.items.filter(
+  (it) => /\\b(?:purse light|bag light)\\b/i.test(it.title) && it.slot === "bag"
+);
+const badClutter = demo.items.filter(
+  (it) =>
+    /otterbox/i.test(it.title) ||
+    /\\b(?:bifold|wristlet)\\s+wallets?\\b/i.test(it.title) ||
+    /\\b2[- ]?pack\\b.*\\beva\\b.*\\brain/i.test(it.title) ||
+    /\\b(?:tricorn|colonial)\\b/i.test(it.title) ||
+    /\\bbjj\\s+gi\\b/i.test(it.title) ||
+    /\\bpadded\\s+bike\\b|\\bcycling\\s+(?:clothes|suit|jersey)\\b/i.test(it.title) ||
+    /\\bbathing\\s+suits?\\b/i.test(it.title) ||
+    /\\bunion\\s+suits?\\b/i.test(it.title) ||
+    /\\b(?:lingerie|cami\\s+sets?)\\b/i.test(it.title)
+);
+const dressSeeds = demo.items.filter(
+  (it) =>
+    it.slot === "one_piece" &&
+    /\\bdress\\b/i.test(it.title) &&
+    !/\\b(men'?s?|unisex)\\b/i.test(it.title)
+);
+const dressMenLeaks = [];
+for (const d of dressSeeds) {
+  const lk = app.buildLookClientSide({ seedItemIdxs: [d.item_idx] });
+  if (lk.complete_look.some((p) => p.audience === "men")) {
+    dressMenLeaks.push({ title: d.title, aud: d.aud, eff: lk.effective_audience });
+  }
+}
+const crossGenderMixes = [];
+for (const it of demo.items) {
+  if (it.slot === "excluded") continue;
+  const lk = app.buildLookClientSide({ seedItemIdxs: [it.item_idx] });
+  const lookAuds = new Set(lk.complete_look.map((p) => p.audience));
+  if (lookAuds.has("men") && lookAuds.has("women")) {
+    crossGenderMixes.push({ seed: it.item_idx, where: "complete_look" });
+    continue;
+  }
+  const slotAuds = new Set();
+  for (const cands of Object.values(lk.slots)) {
+    for (const c of cands) slotAuds.add(c.audience);
+  }
+  if (slotAuds.has("men") && slotAuds.has("women")) {
+    crossGenderMixes.push({ seed: it.item_idx, where: "slots" });
+  }
+}
+const whiteExp =
+  (demo.intent_rules &&
+    demo.intent_rules.color_expansions &&
+    demo.intent_rules.color_expansions.white) ||
+  [];
+
+console.log(JSON.stringify({
+  white_shoes: qWhiteShoes.recommendations.slice(0, 5).map((c) => ({
+    title: c.title, l2: c.category_l2, l3: c.category_l3,
+    aud: (itemById.get(c.item_idx) || {}).aud
+  })),
+  tenis: qTenis.recommendations.slice(0, 5).map((c) => ({
+    title: c.title, l2: c.category_l2, l3: c.category_l3,
+    aud: (itemById.get(c.item_idx) || {}).aud
+  })),
+  bag: qBag.recommendations.slice(0, 5).map((c) => ({
+    title: c.title, l2: c.category_l2, l3: c.category_l3
+  })),
+  baby_blue_dress: qBabyBlueDress.recommendations.slice(0, 5).map((c) => {
+    const it = itemById.get(c.item_idx) || {};
+    return { title: c.title, l2: c.category_l2, l3: c.category_l3, slot: it.slot, aud: it.aud };
+  }),
+  tenis_infantil: qTenisInfantil.recommendations.slice(0, 5).map((c) => {
+    const it = itemById.get(c.item_idx) || {};
+    return { title: c.title, l2: c.category_l2, l3: c.category_l3, slot: it.slot, aud: it.aud };
+  }),
+  gibberish_zero: Boolean(qGibberish.zero_match),
+  gibberish_len: qGibberish.recommendations.length,
+  look_sneaker_slots: lookSneaker.complete_look.map((p) => p.slot),
+  look_sneaker_auds: lookSneaker.complete_look.map((p) => p.audience),
+  look_bag_slots: lookBag.complete_look.map((p) => p.slot),
+  look_bag_auds: lookBag.complete_look.map((p) => p.audience),
+  look_boho_slots: lookBoho.complete_look.map((p) => p.slot),
+  look_tenis_casual_slots: lookTenisCasual.complete_look.map((p) => p.slot),
+  look_tenis_casual_excl: lookTenisCasual.excluded_slots,
+  has_9083: has9083,
+  look_9083_slots: look9083 ? look9083.complete_look.map((p) => p.slot) : [],
+  look_9083_excl: look9083 ? look9083.excluded_slots : [],
+  bad_pant_trouser_gaiter_count: badPantTrouserGaiter.length,
+  bad_purse_light_count: badPurseLight.length,
+  bad_clutter_count: badClutter.length,
+  dress_seed_count: dressSeeds.length,
+  dress_men_leaks: dressMenLeaks,
+  cross_gender_mixes: crossGenderMixes,
+  has_standalone_off_in_white: whiteExp.includes("off"),
+}));
+""",
+    )
+    assert res["has_standalone_off_in_white"] is False
+    assert res["bad_pant_trouser_gaiter_count"] == 0
+    assert res["bad_purse_light_count"] == 0
+    assert res["bad_clutter_count"] == 0
+    assert res["dress_seed_count"] > 0
+    assert res["dress_men_leaks"] == []
+    assert res["cross_gender_mixes"] == []
+
+    if "one_piece" in res["look_tenis_casual_excl"]:
+        assert "top" in res["look_tenis_casual_slots"]
+        assert "bottom" in res["look_tenis_casual_slots"]
+        assert "one_piece" not in res["look_tenis_casual_slots"]
+    else:
+        assert "top" in res["look_tenis_casual_excl"]
+        assert "bottom" in res["look_tenis_casual_excl"]
+        assert "one_piece" in res["look_tenis_casual_slots"]
+        assert "top" not in res["look_tenis_casual_slots"]
+        assert "bottom" not in res["look_tenis_casual_slots"]
+    if res["has_9083"]:
+        assert "one_piece" in res["look_9083_excl"]
+        assert "top" in res["look_9083_slots"]
+        assert "bottom" in res["look_9083_slots"]
+        assert "one_piece" not in res["look_9083_slots"]
+
+    assert len(res["baby_blue_dress"]) > 0
+    for item in res["baby_blue_dress"]:
+        low = f"{item['title']} {item['l3']}".lower()
+        assert item["slot"] == "one_piece"
+        assert item["aud"] != "kids"
+        assert "dress pant" not in low
+        assert "dress shirt" not in low
+        assert "fedora" not in low
+
+    assert len(res["tenis_infantil"]) > 0
+    assert any(item["aud"] == "kids" for item in res["tenis_infantil"])
+    for item in res["tenis_infantil"]:
+        assert item["slot"] == "footwear"
+
+    assert len(res["white_shoes"]) == 5
+    for item in res["white_shoes"]:
+        low = f"{item['title']} {item['l2']} {item['l3']}".lower()
+        assert item["aud"] != "kids"
+        assert "earring" not in low
+        assert "sunglasses" not in low
+        assert "backpack" not in low
+        assert "strike off" not in item["title"].lower()
+
+    assert len(res["tenis"]) == 5
+    for item in res["tenis"]:
+        low = f"{item['title']} {item['l2']} {item['l3']}".lower()
+        assert item["aud"] != "kids"
+        assert "backpack" not in low
+        assert "sackpack" not in low
+        assert "clog" not in low
+
+    assert len(res["bag"]) == 5
+    for item in res["bag"]:
+        low = f"{item['title']} {item['l3']}".lower()
+        assert "wallet" not in low
+        assert "money clip" not in low
+        assert "backpack" not in low
+
+    assert res["gibberish_zero"] is True
+    assert res["gibberish_len"] == 0
+
+    for slots in (res["look_sneaker_slots"], res["look_bag_slots"], res["look_boho_slots"]):
+        assert "excluded" not in slots
+        assert not ("one_piece" in slots and ("top" in slots or "bottom" in slots))
+        assert len(slots) == len(set(slots))
+    assert "kids" not in res["look_sneaker_auds"]
+    assert "men" not in res["look_bag_auds"]
+    assert "kids" not in res["look_bag_auds"]

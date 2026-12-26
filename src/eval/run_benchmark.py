@@ -33,10 +33,12 @@ from src.contracts import (
     ProjectConfig,
     UserContext,
     compute_user_vector,
+    l2_normalize,
     load_config,
 )
 from src.eval.metrics import RecommenderProtocol, evaluate_recommender
 from src.reranker.features import SharedFeatureExtractor
+from src.serving.query_grounding import CatalogQueryIndex, score_stage2_with_query
 
 CPU_BASELINES: tuple[str, ...] = ("popularity", "bm25", "als", "ease")
 
@@ -82,10 +84,12 @@ class TwoStageEvalRecommender:
         self.extractor = extractor
         self.use_collab_features = use_collab_features
         self._num_items: int = 0
+        self._item_txt: np.ndarray | None = None
         self._item_fused: np.ndarray | None = None
         self._faiss_index: faiss.Index | None = None
         self._feature_extractor: SharedFeatureExtractor | None = None
         self._booster: lgb.Booster | None = None
+        self._query_index: CatalogQueryIndex | None = None
         self._query_cache: dict[str, np.ndarray] = {}
 
     def fit(
@@ -96,12 +100,14 @@ class TwoStageEvalRecommender:
     ) -> TwoStageEvalRecommender:
         paths = self.cfg.paths
         emb_dir = embeddings_dir or paths.embeddings_dir(self.stage1_run)
-        item_img = np.load(emb_dir / "item_img.npy")
-        item_txt = np.load(emb_dir / "item_txt.npy")
-        item_fused = np.load(emb_dir / "item_fused.npy")
+        item_img = np.load(emb_dir / "item_img.npy").astype(np.float32)
+        item_txt = np.load(emb_dir / "item_txt.npy").astype(np.float32)
+        item_fused = np.load(emb_dir / "item_fused.npy").astype(np.float32)
         self._num_items = len(catalog_df)
+        self._item_txt = item_txt
         self._item_fused = item_fused
         self._faiss_index = faiss.read_index(str(emb_dir / "faiss.index"))
+        self._query_index = CatalogQueryIndex(catalog_df)
 
         collab = None
         if self.use_collab_features:
@@ -124,10 +130,36 @@ class TwoStageEvalRecommender:
     def _encode_query(self, query_text: str) -> np.ndarray | None:
         if query_text in self._query_cache:
             return self._query_cache[query_text]
-        if self.extractor is None:
-            return None
-        vec = np.asarray(self.extractor.encode_texts([query_text])[0], dtype=np.float32)
-        self._query_cache[query_text] = vec
+
+        lex_vec: np.ndarray | None = None
+        has_match = False
+        if self._query_index is not None and self._item_txt is not None:
+            lex_vec, has_match = self._query_index.encode_text_centroid(
+                query_text=query_text,
+                item_txt_emb=self._item_txt,
+                top_k=20,
+                temperature=0.70,
+            )
+
+        sig_vec: np.ndarray | None = None
+        if self.extractor is not None:
+            try:
+                sig_vec = l2_normalize(
+                    np.asarray(self.extractor.encode_texts([query_text])[0], dtype=np.float32)
+                )
+            except Exception:
+                sig_vec = None
+
+        vec: np.ndarray | None = None
+        if sig_vec is not None and lex_vec is not None and has_match:
+            vec = l2_normalize(0.30 * sig_vec + 0.70 * lex_vec)
+        elif sig_vec is not None:
+            vec = sig_vec
+        elif lex_vec is not None and has_match:
+            vec = lex_vec
+
+        if vec is not None:
+            self._query_cache[query_text] = vec
         return vec
 
     def recommend(
@@ -146,7 +178,9 @@ class TwoStageEvalRecommender:
         ):
             raise RuntimeError("TwoStageEvalRecommender must be fitted before recommend().")
 
-        q_emb = self._encode_query(query_text) if query_text else None
+        clean_query = query_text.strip() if query_text is not None else ""
+        has_text_query = bool(clean_query)
+        q_emb = self._encode_query(clean_query) if has_text_query else None
         if len(history_item_idxs) == 0 and q_emb is None:
             return np.empty(0, dtype=np.int64)
 
@@ -162,25 +196,62 @@ class TwoStageEvalRecommender:
 
         excl_set = {int(i) for i in exclude_items} if exclude_items else set()
         stage2_k = max(int(top_k), int(self.cfg.stage2.top_k_candidates))
-        search_k = min(self._faiss_index.ntotal, stage2_k + len(excl_set))
-        raw_scores, raw_idxs = self._faiss_index.search(u_vec.reshape(1, -1), search_k)
 
-        cand_idxs: list[int] = []
-        cand_scores: list[float] = []
-        for idx_val, score_val in zip(raw_idxs[0], raw_scores[0]):
-            c_int = int(idx_val)
-            if c_int < 0 or c_int in excl_set:
-                continue
-            cand_idxs.append(c_int)
-            cand_scores.append(float(score_val))
-            if len(cand_idxs) >= stage2_k:
-                break
+        match_details = None
+        if has_text_query and self._query_index is not None:
+            match_details = self._query_index.score_details(clean_query)
 
-        if not cand_idxs:
-            return np.empty(0, dtype=np.int64)
+        if has_text_query and match_details is not None and match_details.has_lexical_match:
+            pool_k = min(self._faiss_index.ntotal, max(stage2_k, 200))
+            search_k = min(self._faiss_index.ntotal, pool_k + len(excl_set))
+            raw_scores, raw_idxs = self._faiss_index.search(u_vec.reshape(1, -1), search_k)
+            faiss_idxs = [
+                int(idx_val)
+                for idx_val in raw_idxs[0]
+                if int(idx_val) >= 0 and int(idx_val) not in excl_set
+            ][:pool_k]
+            lex_idxs, _, _ = self._query_index.search(
+                clean_query, top_k=pool_k, exclude_items=excl_set
+            )
+            merged_arr = np.unique(
+                np.concatenate([np.asarray(faiss_idxs, dtype=np.int64), lex_idxs])
+            ).astype(np.int64)
+            if len(merged_arr) == 0:
+                return np.empty(0, dtype=np.int64)
+            dense_s = (self._item_fused[merged_arr] @ u_vec).astype(np.float32)
+            max_lex = float(np.max(match_details.lexical_scores))
+            lex_norm = (match_details.lexical_scores[merged_arr] / max(max_lex, 1e-6)).astype(
+                np.float32
+            )
+            align_norm = (
+                np.clip(match_details.alignment_scores[merged_arr], -3.2, 2.5) / 2.5
+            ).astype(np.float32)
+            hybrid_scores = (0.45 * dense_s + 0.35 * lex_norm + 0.30 * align_norm).astype(
+                np.float32
+            )
+            order_s1 = np.argsort(-hybrid_scores, kind="stable")[:stage2_k]
+            cand_arr = merged_arr[order_s1]
+            s1_arr = hybrid_scores[order_s1]
+        else:
+            search_k = min(self._faiss_index.ntotal, stage2_k + len(excl_set))
+            raw_scores, raw_idxs = self._faiss_index.search(u_vec.reshape(1, -1), search_k)
 
-        cand_arr = np.asarray(cand_idxs, dtype=np.int64)
-        s1_arr = np.asarray(cand_scores, dtype=np.float32)
+            cand_idxs: list[int] = []
+            cand_scores: list[float] = []
+            for idx_val, score_val in zip(raw_idxs[0], raw_scores[0]):
+                c_int = int(idx_val)
+                if c_int < 0 or c_int in excl_set:
+                    continue
+                cand_idxs.append(c_int)
+                cand_scores.append(float(score_val))
+                if len(cand_idxs) >= stage2_k:
+                    break
+
+            if not cand_idxs:
+                return np.empty(0, dtype=np.int64)
+            cand_arr = np.asarray(cand_idxs, dtype=np.int64)
+            s1_arr = np.asarray(cand_scores, dtype=np.float32)
+
         feats_df = self._feature_extractor.extract(
             UserContext(
                 user_idx=user_idx,
@@ -191,8 +262,23 @@ class TwoStageEvalRecommender:
             ),
             CandidateBatch(item_idxs=cand_arr, stage1_scores=s1_arr),
         )
-        ordered = feats_df[list(RERANKER_FEATURE_NAMES)].to_numpy(dtype=np.float32)
-        s2_scores = np.asarray(self._booster.predict(ordered), dtype=np.float64)
+        if has_text_query and self._query_index is not None:
+            s2_scores_f32, _ = score_stage2_with_query(
+                features_df=feats_df,
+                stage1_scores=s1_arr,
+                cand_idxs=cand_arr,
+                query_text=clean_query,
+                query_index=self._query_index,
+                history_len=len(history_item_idxs),
+                booster=self._booster,
+                top_contrib_k=3,
+                match_details=match_details,
+            )
+            s2_scores = s2_scores_f32.astype(np.float64)
+        else:
+            ordered = feats_df[list(RERANKER_FEATURE_NAMES)].to_numpy(dtype=np.float32)
+            s2_scores = np.asarray(self._booster.predict(ordered), dtype=np.float64)
+
         order = np.argsort(-s2_scores, kind="stable")[: min(top_k, len(cand_arr))]
         return cand_arr[order]
 
@@ -201,7 +287,48 @@ def _resolve_stage1_checkpoint_or_base(cfg: ProjectConfig, run_name: str) -> str
     ckpt_dir = cfg.paths.root / "checkpoints" / run_name
     if ckpt_dir.exists() and (ckpt_dir / "config.json").exists():
         return str(ckpt_dir)
+    # Check if the HF model repo snapshot exists locally with config.json, else fall back
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap_dir = Path(
+            snapshot_download(repo_id=cfg.hf_hub.model_repo_id, local_files_only=True)
+        )
+        if (snap_dir / "config.json").exists():
+            return str(snap_dir)
+    except Exception:
+        pass
+    try:
+        from huggingface_hub import snapshot_download
+
+        base_snap = Path(
+            snapshot_download(repo_id=cfg.stage1.base_model_id, local_files_only=True)
+        )
+        if (base_snap / "config.json").exists():
+            return str(base_snap)
+    except Exception:
+        pass
     return cfg.stage1.base_model_id
+
+
+def _resolve_artifacts_dir_if_needed(
+    cfg: ProjectConfig, artifacts_dir: Path | None
+) -> ProjectConfig:
+    if artifacts_dir is not None:
+        return cfg.model_copy(update={"artifacts_dir": artifacts_dir})
+    if cfg.paths.catalog_path.exists():
+        return cfg
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap_dir = Path(
+            snapshot_download(repo_id=cfg.hf_hub.model_repo_id, local_files_only=True)
+        )
+        if (snap_dir / "catalog.parquet").exists():
+            return cfg.model_copy(update={"artifacts_dir": snap_dir})
+    except Exception:
+        pass
+    return cfg
 
 
 def _build_baseline(
@@ -522,6 +649,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional override for config.artifacts_dir (falls back to local HF cache if needed).",
+    )
+    parser.add_argument(
         "--backup-dir",
         type=Path,
         default=None,
@@ -529,7 +662,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    cfg = load_config(args.config)
+    cfg = _resolve_artifacts_dir_if_needed(load_config(args.config), args.artifacts_dir)
     parsed_baselines = _parse_baseline_list(args.baselines)
     reports = run_benchmark(
         config=cfg,

@@ -22,6 +22,13 @@ import plotly.graph_objects as go
 from PIL import Image
 
 from src.contracts import RecommendationResponse, XRayCandidate
+from src.serving.outfit import (
+    OUTFIT_SLOTS,
+    SLOT_DISPLAY_LABELS,
+    OutfitResponse,
+    build_outfit,
+    classify_garment_slot,
+)
 from src.serving.pipeline import TwoStageEngine
 
 APP_DIR = Path(__file__).resolve().parent
@@ -95,8 +102,7 @@ def format_gallery_items(
             badges.append(f"▼{cand.rank_delta}")
         badge_suffix = f" [{' · '.join(badges)}]" if badges else ""
         caption = (
-            f"#{cand.stage2_rank} {cand.title} · {cand.brand} · "
-            f"${cand.price:.2f}{badge_suffix}"
+            f"#{cand.stage2_rank} {cand.title} · {cand.brand} · ${cand.price:.2f}{badge_suffix}"
         )
         gallery_items.append((pil_img, caption))
         item_idxs.append(cand.item_idx)
@@ -126,9 +132,7 @@ def build_umap_figure(
         mask = plot_umap_df["cluster_label"].astype(str) == cat_name
         sub_u = plot_umap_df.loc[mask]
         sub_c = cat_df.iloc[sub_u["item_idx"].to_numpy(dtype=np.int64)]
-        color = CATEGORY_PALETTE.get(
-            cat_name, FALLBACK_PALETTE[idx % len(FALLBACK_PALETTE)]
-        )
+        color = CATEGORY_PALETTE.get(cat_name, FALLBACK_PALETTE[idx % len(FALLBACK_PALETTE)])
         hover_texts = [
             f"<b>{html.escape(str(r.title))}</b><br>"
             f"{html.escape(str(r.brand))} · {html.escape(str(r.category_l3))} · ${r.price:.2f}"
@@ -270,7 +274,7 @@ def render_session_strip_html(
     if query_text and query_text.strip():
         parts.append(
             f'<span class="click-tag"><strong>Query:</strong> '
-            f'{html.escape(query_text.strip())}</span>'
+            f"{html.escape(query_text.strip())}</span>"
         )
     if has_image:
         parts.append('<span class="click-tag"><strong>Visual Ref:</strong> Uploaded Image</span>')
@@ -279,9 +283,7 @@ def render_session_strip_html(
         for step_idx, item_idx in enumerate(history_item_idxs, start=1):
             title = html.escape(engine._titles[int(item_idx)])
             price = engine._prices[int(item_idx)]
-            parts.append(
-                f'<span class="click-tag">#{step_idx} {title} (${price:.0f})</span>'
-            )
+            parts.append(f'<span class="click-tag">#{step_idx} {title} (${price:.0f})</span>')
     elif not (query_text and query_text.strip()) and not has_image:
         parts.append(
             '<span class="click-tag">Cold-Start Showcase — Click any product tile '
@@ -326,7 +328,7 @@ def render_xray_html(response: RecommendationResponse, has_reranker: bool) -> st
                 val_str = f"={contrib.value:.2f}" if contrib.value is not None else "=NaN"
                 shap_chips.append(
                     f'<span class="shap-chip {cls}">'
-                    f'{html.escape(label)}{val_str} ({sign}{contrib.shap_value:.3f})</span>'
+                    f"{html.escape(label)}{val_str} ({sign}{contrib.shap_value:.3f})</span>"
                 )
             shap_row = f'<div class="shap-row">{"".join(shap_chips)}</div>'
         else:
@@ -421,6 +423,243 @@ def run_recommendation_step(
         has_image=reference_image is not None,
     )
     return gallery_items, gallery_item_idxs, clean_history, umap_fig, xray_html, session_html
+
+
+OUTFIT_EXAMPLE_QUERIES: tuple[str, ...] = (
+    "tênis minimalista branco casual",
+    "boho summer dress",
+    "casual streetwear black jacket",
+    "tailored classic neutral look",
+)
+
+
+def build_outfit_seed_choices(
+    engine: TwoStageEngine,
+    max_choices: int = 120,
+) -> list[tuple[str, int]]:
+    """Build balanced wearable dropdown choices ``(label, item_idx)`` across garment slots."""
+    cat_df = engine.catalog_df
+    slot_buckets: dict[str, list[tuple[int, int]]] = {s: [] for s in OUTFIT_SLOTS}
+    for row in cat_df.itertuples(index=False):
+        slot = classify_garment_slot(row)
+        if slot in slot_buckets:
+            pop = int(row.rating_count_s1) if hasattr(row, "rating_count_s1") else 0
+            slot_buckets[slot].append((pop, int(row.item_idx)))
+
+    for s in OUTFIT_SLOTS:
+        slot_buckets[s].sort(key=lambda x: (-x[0], x[1]))
+
+    selected_idxs: list[int] = []
+    cursors = {s: 0 for s in OUTFIT_SLOTS}
+    while len(selected_idxs) < max_choices:
+        progressed = False
+        for s in OUTFIT_SLOTS:
+            pos = cursors[s]
+            bucket = slot_buckets[s]
+            if pos < len(bucket):
+                selected_idxs.append(bucket[pos][1])
+                cursors[s] = pos + 1
+                progressed = True
+                if len(selected_idxs) >= max_choices:
+                    break
+        if not progressed:
+            break
+
+    choices: list[tuple[str, int]] = []
+    for item_i in selected_idxs:
+        row = cat_df.iloc[item_i]
+        slot = classify_garment_slot(row)
+        slot_lbl = SLOT_DISPLAY_LABELS.get(slot, slot.title())
+        title = str(row["title"])[:52]
+        price = float(row["price"])
+        choices.append((f"[{slot_lbl}] {title} · ${price:.0f} (#{item_i})", item_i))
+    return choices
+
+
+def render_outfit_anchor_html(response: OutfitResponse) -> str:
+    """Render HTML summary banner for the outfit anchor piece(s), audience, and rules."""
+    anchor_tags: list[str] = []
+    for anch in response.anchor_items:
+        slot_lbl = SLOT_DISPLAY_LABELS.get(anch.slot, anch.slot.title())
+        anchor_tags.append(
+            f'<span class="click-tag"><strong>{html.escape(slot_lbl)}:</strong> '
+            f"{html.escape(anch.title[:64])} (${anch.price:.0f})</span>"
+        )
+
+    aud_label = response.effective_audience.title()
+    rule_pills = [f'<span class="outfit-pill">Audience: {html.escape(aud_label)}</span>']
+    if response.query_text:
+        rule_pills.append(
+            f'<span class="outfit-pill">Vibe: {html.escape(response.query_text)}</span>'
+        )
+    if response.excluded_slots:
+        excl_names = ", ".join(SLOT_DISPLAY_LABELS.get(s, s) for s in response.excluded_slots)
+        rule_pills.append(
+            f'<span class="outfit-pill outfit-pill-muted">'
+            f"Mutually exclusive skipped: {html.escape(excl_names)}</span>"
+        )
+
+    return f"""
+    <div class="session-strip outfit-anchor-strip">
+      <div class="outfit-anchor-top">
+        <div class="session-strip-title">Montar Look · Anchor &amp; Styling Rules</div>
+        <div class="outfit-pill-row">{"".join(rule_pills)}</div>
+      </div>
+      <div class="session-clicks">{"".join(anchor_tags)}</div>
+    </div>
+    """
+
+
+def render_outfit_breakdown_html(response: OutfitResponse) -> str:
+    """Render the slot-by-slot compatible wardrobe breakdown with compatibility drivers."""
+    anchors_by_slot: dict[str, list[Any]] = {}
+    for anch in response.anchor_items:
+        anchors_by_slot.setdefault(anch.slot, []).append(anch)
+
+    display_groups: list[tuple[str, str]] = [
+        ("top", "Top"),
+        ("bottom_or_dress", "Bottom / Dress"),
+        ("outerwear", "Outerwear"),
+        ("footwear", "Footwear"),
+        ("bag", "Bag"),
+        ("accessory", "Accessory"),
+    ]
+
+    cards: list[str] = []
+    for group_key, group_title in display_groups:
+        if group_key == "bottom_or_dress":
+            has_one_piece = (
+                "one_piece" in anchors_by_slot
+                or "one_piece" in response.slots
+                and ("bottom" not in response.slots and "bottom" not in anchors_by_slot)
+            )
+            # Check complete_look choice first
+            look_slots = {c.slot for c in response.complete_look}
+            if "one_piece" in look_slots:
+                active_slot = "one_piece"
+            elif "bottom" in look_slots or "bottom" in response.slots:
+                active_slot = "bottom"
+            elif has_one_piece:
+                active_slot = "one_piece"
+            else:
+                active_slot = "bottom"
+            slot_heading = SLOT_DISPLAY_LABELS.get(active_slot, group_title)
+        else:
+            active_slot = group_key
+            slot_heading = group_title
+
+        anch_list = anchors_by_slot.get(active_slot, [])
+        cand_list = response.slots.get(active_slot, [])
+
+        if anch_list:
+            rows_html = []
+            for a in anch_list:
+                rows_html.append(
+                    f"""
+                    <div class="outfit-item-row outfit-item-anchor">
+                      <div class="outfit-item-main">
+                        <span class="outfit-item-title">{html.escape(a.title)}</span>
+                        <span class="outfit-item-meta">
+                          {html.escape(a.brand)} · {html.escape(a.category_l3)} · ${a.price:.2f}
+                        </span>
+                      </div>
+                      <span class="badge-cold">ANCHOR</span>
+                    </div>
+                    """
+                )
+            cards.append(
+                f"""
+                <div class="xray-card outfit-slot-card">
+                  <div class="outfit-slot-head">{html.escape(slot_heading)}</div>
+                  {"".join(rows_html)}
+                </div>
+                """
+            )
+        elif active_slot in response.excluded_slots and not cand_list:
+            cards.append(
+                f"""
+                <div class="xray-card outfit-slot-card outfit-slot-muted">
+                  <div class="outfit-slot-head">{html.escape(slot_heading)}</div>
+                  <div class="outfit-item-meta">
+                    Skipped to preserve Dress / One-Piece vs Top + Bottom exclusivity.
+                  </div>
+                </div>
+                """
+            )
+        elif cand_list:
+            rows_html = []
+            for rank_i, cand in enumerate(cand_list[:3], start=1):
+                driver_chips = "".join(
+                    f'<span class="shap-chip shap-pos">{html.escape(d)}</span>'
+                    for d in cand.drivers[:3]
+                )
+                rows_html.append(
+                    f"""
+                    <div class="outfit-item-row">
+                      <div class="outfit-item-top">
+                        <div class="outfit-item-main">
+                          <div class="outfit-item-title">#{rank_i} {html.escape(cand.title)}</div>
+                          <div class="outfit-item-meta">
+                            {html.escape(cand.brand)} · {html.escape(cand.category_l3)}
+                            · ${cand.price:.2f} · {html.escape(cand.audience.title())}
+                          </div>
+                        </div>
+                        <span class="delta-pos">Compat {cand.score:.2f}</span>
+                      </div>
+                      <div class="shap-row">{driver_chips}</div>
+                    </div>
+                    """
+                )
+            cards.append(
+                f"""
+                <div class="xray-card outfit-slot-card">
+                  <div class="outfit-slot-head">{html.escape(slot_heading)}</div>
+                  {"".join(rows_html)}
+                </div>
+                """
+            )
+
+    return f"""
+    <div class="xray-panel outfit-breakdown-panel">
+      <div class="xray-section-header">
+        <div class="xray-section-title">Slot-by-Slot Compatible Pieces</div>
+        <div class="xray-mode-badge xray-mode-active">{len(response.complete_look)}-Piece Look</div>
+      </div>
+      <div class="xray-list outfit-slot-list">
+        {"".join(cards)}
+      </div>
+    </div>
+    """
+
+
+def run_outfit_step(
+    engine: TwoStageEngine,
+    seed_item_idxs: Sequence[int] = (),
+    query_text: str | None = None,
+    top_per_slot: int = 4,
+) -> tuple[list[tuple[Image.Image, str]], str, str]:
+    """Build a complementary outfit and return gallery tuples, anchor HTML, and breakdown HTML."""
+    response = build_outfit(
+        catalog_df=engine.catalog_df,
+        item_img_emb=engine.item_img_emb,
+        item_fused_emb=engine.item_fused_emb,
+        seed_item_idxs=seed_item_idxs,
+        query_text=query_text,
+        top_per_slot=top_per_slot,
+        item_txt_emb=engine.item_txt_emb,
+        bayes_prior_m=float(engine.feature_extractor.bayes_prior_m),
+    )
+    gallery_items: list[tuple[Image.Image, str]] = []
+    for cand in response.complete_look:
+        pil_img = engine.get_item_pil_image(cand.item_idx)
+        slot_lbl = SLOT_DISPLAY_LABELS.get(cand.slot, cand.slot.title())
+        prefix = "ANCHOR · " if cand.is_anchor else ""
+        caption = f"[{prefix}{slot_lbl}] {cand.title} · {cand.brand} · ${cand.price:.2f}"
+        gallery_items.append((pil_img, caption))
+
+    anchor_html = render_outfit_anchor_html(response)
+    breakdown_html = render_outfit_breakdown_html(response)
+    return gallery_items, anchor_html, breakdown_html
 
 
 def _load_theme_css() -> str:
@@ -519,6 +758,78 @@ def create_demo(
 
         return _handler
 
+    seed_choices = build_outfit_seed_choices(active_engine)
+    default_seed = seed_choices[0][1] if seed_choices else None
+    init_outfit_gal, init_outfit_anchor, init_outfit_breakdown = run_outfit_step(
+        engine=active_engine,
+        seed_item_idxs=[default_seed] if default_seed is not None else (),
+        query_text="",
+    )
+
+    def on_build_outfit(
+        seed_idx: int | None,
+        outfit_query: str,
+    ) -> tuple[list[tuple[Image.Image, str]], str, str]:
+        q_clean = (outfit_query or "").strip()
+        if q_clean and seed_idx is None:
+            seeds: Sequence[int] = ()
+        elif seed_idx is not None:
+            seeds = [int(seed_idx)]
+        else:
+            seeds = ()
+        return run_outfit_step(
+            engine=active_engine,
+            seed_item_idxs=seeds,
+            query_text=q_clean or None,
+        )
+
+    def on_style_top1(
+        gallery_idxs: list[int],
+        outfit_query: str,
+    ) -> tuple[int | None, list[tuple[Image.Image, str]], str, str]:
+        if gallery_idxs:
+            top_idx = int(gallery_idxs[0])
+            gal, anch, brk = run_outfit_step(
+                engine=active_engine,
+                seed_item_idxs=[top_idx],
+                query_text=(outfit_query or "").strip() or None,
+            )
+            return top_idx, gal, anch, brk
+        gal, anch, brk = run_outfit_step(
+            engine=active_engine,
+            seed_item_idxs=(),
+            query_text=(outfit_query or "").strip() or None,
+        )
+        return None, gal, anch, brk
+
+    def on_style_last_click(
+        history: list[int],
+        gallery_idxs: list[int],
+        outfit_query: str,
+    ) -> tuple[int | None, list[tuple[Image.Image, str]], str, str]:
+        target_idx: int | None = None
+        if history:
+            target_idx = int(history[-1])
+        elif gallery_idxs:
+            target_idx = int(gallery_idxs[0])
+        gal, anch, brk = run_outfit_step(
+            engine=active_engine,
+            seed_item_idxs=[target_idx] if target_idx is not None else (),
+            query_text=(outfit_query or "").strip() or None,
+        )
+        return target_idx, gal, anch, brk
+
+    def _make_outfit_chip_handler(chip_q: str) -> Any:
+        def _handler() -> tuple[None, str, list[tuple[Image.Image, str]], str, str]:
+            gal, anch, brk = run_outfit_step(
+                engine=active_engine,
+                seed_item_idxs=(),
+                query_text=chip_q,
+            )
+            return None, chip_q, gal, anch, brk
+
+        return _handler
+
     with gr.Blocks(title="Atelier Multimodal RecSys · Two-Stage Fashion Search") as demo:
         if css_text:
             gr.HTML(f"<style>{css_text}</style>")
@@ -529,15 +840,15 @@ def create_demo(
               <div class="eyebrow">Two-Stage Multimodal Fashion Discovery</div>
               <h1>SigLIP 2 LoRA + FAISS Retrieval &amp; LightGBM LambdaMART Reranker</h1>
               <p>
-                Search by PT-BR or EN vibe, upload a reference look, or click items in the editorial
-                gallery to watch your semantic preference vector travel across the 2D UMAP catalog
-                with real-time TreeSHAP Pipeline X-Ray explanations.
+                Search by PT-BR or EN vibe, upload a reference look, click items in the editorial
+                gallery to watch your semantic preference vector travel across the 2D UMAP catalog,
+                or build a complete complementary outfit in Montar Look.
               </p>
               <div class="editorial-pill-row">
                 <span class="editorial-pill">Stage 1: SigLIP 2 + FAISS IndexFlatIP</span>
                 <span class="editorial-pill">Stage 2: LightGBM LambdaMART (18 Features)</span>
                 <span class="editorial-pill">Explainability: Exact TreeSHAP</span>
-                <span class="editorial-pill">Zero-Leakage 4-Way Temporal Split</span>
+                <span class="editorial-pill">Complementary Montar Look Engine</span>
               </div>
             </div>
             """
@@ -546,105 +857,198 @@ def create_demo(
         history_state = gr.State(value=init_history)
         gallery_idxs_state = gr.State(value=init_gallery_idxs)
 
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=7):
-                query_box = gr.Textbox(
-                    label="PT-BR / EN Vibe Search",
-                    placeholder=(
-                        'Ex: "tênis minimalista branco casual" ou "tailored black leather boots"'
-                    ),
-                    value="",
-                    lines=1,
+        main_outputs: list[Any] = []
+        with gr.Tabs():
+            with gr.Tab("Storefront Search & X-Ray"):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=7):
+                        query_box = gr.Textbox(
+                            label="PT-BR / EN Vibe Search",
+                            placeholder=(
+                                'Ex: "tênis minimalista branco casual" '
+                                'ou "tailored black leather boots"'
+                            ),
+                            value="",
+                            lines=1,
+                        )
+                    with gr.Column(scale=3):
+                        gr.HTML('<div class="field-heading">Reference Look (Optional)</div>')
+                        ref_image = gr.Image(
+                            label="Reference Look (Optional)",
+                            show_label=False,
+                            type="pil",
+                            sources=["upload", "clipboard"],
+                            height=135,
+                            elem_classes=["ref-upload"],
+                        )
+                    with gr.Column(scale=2):
+                        search_btn = gr.Button(
+                            "Discover",
+                            variant="primary",
+                            elem_classes=["search-primary"],
+                        )
+                        clear_btn = gr.Button("Reset Session", variant="secondary")
+
+                with gr.Row(elem_classes=["chip-row"]):
+                    chip_buttons = [
+                        gr.Button(q, size="sm", elem_classes=["chip-btn"]) for q in EXAMPLE_QUERIES
+                    ]
+
+                session_strip = gr.HTML(value=init_session_html)
+
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=7):
+                        gr.HTML(
+                            '<div class="gallery-heading">Recommended Collection '
+                            "<span>Click any item to refine session</span></div>"
+                        )
+                        gallery = gr.Gallery(
+                            label="Recommended Collection (Click any item to refine session)",
+                            show_label=False,
+                            value=init_gallery,
+                            columns=3,
+                            rows=4,
+                            height=600,
+                            allow_preview=False,
+                            object_fit="contain",
+                            elem_classes=["rec-gallery"],
+                        )
+                    with gr.Column(scale=5):
+                        xray_panel = gr.HTML(value=init_xray)
+
+                with gr.Row():
+                    umap_plot = gr.Plot(value=init_umap, show_label=False)
+
+                main_outputs = [
+                    gallery,
+                    gallery_idxs_state,
+                    history_state,
+                    umap_plot,
+                    xray_panel,
+                    session_strip,
+                ]
+
+                search_btn.click(
+                    fn=on_search,
+                    inputs=[query_box, ref_image, history_state],
+                    outputs=main_outputs,
                 )
-            with gr.Column(scale=3):
-                gr.HTML('<div class="field-heading">Reference Look (Optional)</div>')
-                ref_image = gr.Image(
-                    label="Reference Look (Optional)",
-                    show_label=False,
-                    type="pil",
-                    sources=["upload", "clipboard"],
-                    height=135,
-                    elem_classes=["ref-upload"],
+                query_box.submit(
+                    fn=on_search,
+                    inputs=[query_box, ref_image, history_state],
+                    outputs=main_outputs,
                 )
-            with gr.Column(scale=2):
-                search_btn = gr.Button(
-                    "Discover",
-                    variant="primary",
-                    elem_classes=["search-primary"],
+                ref_image.change(
+                    fn=on_search,
+                    inputs=[query_box, ref_image, history_state],
+                    outputs=main_outputs,
                 )
-                clear_btn = gr.Button("Reset Session", variant="secondary")
-
-        with gr.Row(elem_classes=["chip-row"]):
-            chip_buttons = [
-                gr.Button(q, size="sm", elem_classes=["chip-btn"])
-                for q in EXAMPLE_QUERIES
-            ]
-
-        session_strip = gr.HTML(value=init_session_html)
-
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=7):
-                gr.HTML(
-                    '<div class="gallery-heading">Recommended Collection '
-                    "<span>Click any item to refine session</span></div>"
+                gallery.select(
+                    fn=on_gallery_select,
+                    inputs=[gallery_idxs_state, history_state, query_box, ref_image],
+                    outputs=main_outputs,
                 )
-                gallery = gr.Gallery(
-                    label="Recommended Collection (Click any item to refine session)",
-                    show_label=False,
-                    value=init_gallery,
-                    columns=3,
-                    rows=4,
-                    height=600,
-                    allow_preview=False,
-                    object_fit="contain",
-                    elem_classes=["rec-gallery"],
+                clear_btn.click(
+                    fn=on_clear_session,
+                    inputs=[],
+                    outputs=[query_box, ref_image, *main_outputs],
                 )
-            with gr.Column(scale=5):
-                xray_panel = gr.HTML(value=init_xray)
+                for chip_btn, chip_q in zip(chip_buttons, EXAMPLE_QUERIES):
+                    chip_btn.click(
+                        fn=_make_chip_handler(chip_q),
+                        inputs=[history_state, ref_image],
+                        outputs=[query_box, *main_outputs],
+                    )
 
-        with gr.Row():
-            umap_plot = gr.Plot(value=init_umap, show_label=False)
+            with gr.Tab("Montar Look (Outfit Builder)"):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=5):
+                        seed_dropdown = gr.Dropdown(
+                            label="Seed Garment (Optional if Vibe Query entered)",
+                            choices=seed_choices,
+                            value=default_seed,
+                            allow_custom_value=False,
+                        )
+                    with gr.Column(scale=4):
+                        outfit_query_box = gr.Textbox(
+                            label="Outfit Vibe / Query-Only Prompt (PT-BR or EN)",
+                            placeholder=(
+                                'Ex: "tênis minimalista branco casual" ou "boho summer dress"'
+                            ),
+                            value="",
+                            lines=1,
+                        )
+                    with gr.Column(scale=3):
+                        build_look_btn = gr.Button(
+                            "Montar Look",
+                            variant="primary",
+                            elem_classes=["search-primary"],
+                        )
+                        with gr.Row():
+                            style_top1_btn = gr.Button(
+                                "Style Current #1 Result", size="sm", variant="secondary"
+                            )
+                            style_last_click_btn = gr.Button(
+                                "Style Last Clicked Item", size="sm", variant="secondary"
+                            )
 
-        main_outputs = [
-            gallery,
-            gallery_idxs_state,
-            history_state,
-            umap_plot,
-            xray_panel,
-            session_strip,
-        ]
+                with gr.Row(elem_classes=["chip-row"]):
+                    outfit_chip_buttons = [
+                        gr.Button(q, size="sm", elem_classes=["chip-btn"])
+                        for q in OUTFIT_EXAMPLE_QUERIES
+                    ]
 
-        search_btn.click(
-            fn=on_search,
-            inputs=[query_box, ref_image, history_state],
-            outputs=main_outputs,
-        )
-        query_box.submit(
-            fn=on_search,
-            inputs=[query_box, ref_image, history_state],
-            outputs=main_outputs,
-        )
-        ref_image.change(
-            fn=on_search,
-            inputs=[query_box, ref_image, history_state],
-            outputs=main_outputs,
-        )
-        gallery.select(
-            fn=on_gallery_select,
-            inputs=[gallery_idxs_state, history_state, query_box, ref_image],
-            outputs=main_outputs,
-        )
-        clear_btn.click(
-            fn=on_clear_session,
-            inputs=[],
-            outputs=[query_box, ref_image, *main_outputs],
-        )
-        for chip_btn, chip_q in zip(chip_buttons, EXAMPLE_QUERIES):
-            chip_btn.click(
-                fn=_make_chip_handler(chip_q),
-                inputs=[history_state, ref_image],
-                outputs=[query_box, *main_outputs],
-            )
+                outfit_anchor_html = gr.HTML(value=init_outfit_anchor)
+
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=6):
+                        gr.HTML(
+                            '<div class="gallery-heading">Complete Look '
+                            "<span>Complementary wardrobe slots "
+                            "(Dress vs Top+Bottom exclusive)</span></div>"
+                        )
+                        outfit_gallery = gr.Gallery(
+                            label="Complete Look",
+                            show_label=False,
+                            value=init_outfit_gal,
+                            columns=3,
+                            rows=2,
+                            height=480,
+                            allow_preview=False,
+                            object_fit="contain",
+                            elem_classes=["rec-gallery", "outfit-gallery"],
+                        )
+                    with gr.Column(scale=6):
+                        outfit_breakdown_html = gr.HTML(value=init_outfit_breakdown)
+
+                outfit_outputs = [outfit_gallery, outfit_anchor_html, outfit_breakdown_html]
+
+                build_look_btn.click(
+                    fn=on_build_outfit,
+                    inputs=[seed_dropdown, outfit_query_box],
+                    outputs=outfit_outputs,
+                )
+                outfit_query_box.submit(
+                    fn=on_build_outfit,
+                    inputs=[seed_dropdown, outfit_query_box],
+                    outputs=outfit_outputs,
+                )
+                style_top1_btn.click(
+                    fn=on_style_top1,
+                    inputs=[gallery_idxs_state, outfit_query_box],
+                    outputs=[seed_dropdown, *outfit_outputs],
+                )
+                style_last_click_btn.click(
+                    fn=on_style_last_click,
+                    inputs=[history_state, gallery_idxs_state, outfit_query_box],
+                    outputs=[seed_dropdown, *outfit_outputs],
+                )
+                for ochip_btn, ochip_q in zip(outfit_chip_buttons, OUTFIT_EXAMPLE_QUERIES):
+                    ochip_btn.click(
+                        fn=_make_outfit_chip_handler(ochip_q),
+                        inputs=[],
+                        outputs=[seed_dropdown, outfit_query_box, *outfit_outputs],
+                    )
 
     # Expose structured callbacks for headless unit tests
     demo._recsys_engine = active_engine  # type: ignore[attr-defined]
@@ -652,6 +1056,11 @@ def create_demo(
         "on_search": on_search,
         "on_gallery_select": on_gallery_select,
         "on_clear_session": on_clear_session,
+    }
+    demo._outfit_callbacks = {  # type: ignore[attr-defined]
+        "on_build_outfit": on_build_outfit,
+        "on_style_top1": on_style_top1,
+        "on_style_last_click": on_style_last_click,
     }
     return demo
 

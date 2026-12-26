@@ -4,24 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VibeRank — Two-Stage Multimodal Fashion RecSys</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=2" />
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
   <div class="page-shell">
     <header class="editorial-hero">
-      <div class="eyebrow">Two-Stage Multimodal Recommender &amp; Pipeline X-Ray</div>
+      <div class="eyebrow">Two-Stage Multimodal Recommender, Pipeline X-Ray &amp; Outfit Builder</div>
       <h1>VibeRank — Bilingual Fashion Discovery (PT-BR / EN)</h1>
       <p>
         Stage 1 retrieves semantic candidates via fine-tuned <b>SigLIP 2 LoRA</b> fused embeddings
-        indexed in <b>FAISS</b>; Stage 2 reranks with out-of-time <b>LightGBM LambdaMART</b> and
-        explains every move via real-time <b>TreeSHAP</b> contributions.
+        indexed in <b>FAISS</b> with precision bilingual intent grounding; Stage 2 reranks with
+        out-of-time <b>LightGBM LambdaMART</b> and explains every move via real-time <b>TreeSHAP</b>.
       </p>
       <div class="editorial-pill-row">
         <span class="editorial-pill" id="pill-catalog-count">24,767 Catalog Items</span>
-        <span class="editorial-pill">SigLIP 2 LoRA (Merged) + FAISS</span>
+        <span class="editorial-pill">SigLIP 2 LoRA + Bilingual Intent Grounding</span>
         <span class="editorial-pill">LightGBM LambdaMART + TreeSHAP</span>
-        <span class="editorial-pill">Zero-Leakage 4-Way Temporal Split</span>
+        <span class="editorial-pill">Montar Look (Complementary Slots)</span>
         <a class="editorial-pill pill-link" href="https://huggingface.co/pedrohbenetton/siglip2-fashion-recsys-multilingual" target="_blank" rel="noopener">HF Model ↗</a>
         <a class="editorial-pill pill-link" href="https://huggingface.co/datasets/pedrohbenetton/fashion-recsys-amazon23-multimodal" target="_blank" rel="noopener">HF Dataset ↗</a>
         <a class="editorial-pill pill-link" href="https://github.com/pedrohbenetton/viberank" target="_blank" rel="noopener">GitHub Repo ↗</a>
@@ -31,6 +31,9 @@
     <nav class="view-tabs" role="tablist" aria-label="Dashboard sections">
       <button class="view-tab active" data-view="storefront" role="tab" aria-selected="true">
         Storefront &amp; Pipeline X-Ray
+      </button>
+      <button class="view-tab" data-view="look" role="tab" aria-selected="false">
+        Montar Look (Outfit Builder)
       </button>
       <button class="view-tab" data-view="benchmark" role="tab" aria-selected="false">
         Full-Catalog Benchmark (11 Models)
@@ -45,7 +48,7 @@
             <input
               id="query-input"
               type="text"
-              placeholder="Ex: tênis minimalista branco casual / tailored black leather boots..."
+              placeholder="Ex: tênis minimalista branco casual / white shoes / minimalist black leather crossbody bag..."
               autocomplete="off"
             />
           </div>
@@ -80,6 +83,65 @@
 
       <section class="umap-section">
         <div id="umap-chart" class="plotly-box umap-box"></div>
+      </section>
+    </main>
+
+    <main id="view-look" class="view-panel" hidden>
+      <section class="search-panel">
+        <div class="look-controls-grid">
+          <div class="look-field-wrap">
+            <label class="field-label" for="look-seed-select">Seed Garment (or Query-Only Anchor)</label>
+            <select id="look-seed-select"></select>
+          </div>
+          <div class="look-field-wrap">
+            <label class="field-label" for="look-query-input">Outfit Vibe / Query Prompt (PT-BR or EN)</label>
+            <input
+              id="look-query-input"
+              type="text"
+              placeholder="Ex: boho summer dress / tênis minimalista branco casual / tailored office..."
+              autocomplete="off"
+            />
+          </div>
+          <div class="look-actions-wrap">
+            <button id="look-build-btn" class="btn-primary" type="button">Montar Look</button>
+            <button id="look-style-top1-btn" class="btn-secondary" type="button">Style #1 Result</button>
+            <button id="look-style-last-btn" class="btn-secondary" type="button">Style Last Click</button>
+            <button id="look-clear-btn" class="btn-secondary" type="button">Reset Look</button>
+          </div>
+        </div>
+        <div class="chip-bar" id="look-chip-bar"></div>
+        <div class="look-anchor-strip" id="look-anchor-strip">
+          <span class="session-label">Look Anchor:</span>
+          <span class="session-pill muted">Select an anchor piece or enter a vibe query</span>
+        </div>
+      </section>
+
+      <section class="look-main-grid">
+        <div class="gallery-column">
+          <div class="gallery-heading">
+            <span>Complete Look</span>
+            <span class="gallery-sub" id="look-complete-sub">Complementary slots · Dress vs Top+Bottom exclusive</span>
+          </div>
+          <div class="look-complete-grid" id="look-complete-grid">
+            <div class="loading-box">Loading Montar Look engine...</div>
+          </div>
+        </div>
+        <aside class="look-slots-column">
+          <div class="xray-shell">
+            <div class="xray-header">
+              <div>
+                <div class="xray-title">Slot-by-Slot Alternatives</div>
+                <div class="xray-sub">Click any piece to swap it into your complete look</div>
+              </div>
+              <div class="latency-row" id="look-meta-pills"></div>
+            </div>
+            <div id="look-slots-panel"></div>
+          </div>
+        </aside>
+      </section>
+
+      <section class="umap-section">
+        <div id="look-umap-chart" class="plotly-box umap-box"></div>
       </section>
     </main>
 
@@ -150,6 +212,6 @@
     </main>
   </div>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=2"></script>
 </body>
 </html>
